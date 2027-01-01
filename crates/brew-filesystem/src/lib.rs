@@ -109,6 +109,8 @@ impl FsCapabilities {
     pub const RANGE_READ: Self = Self(1 << 9);
     /// Atomic rename on the same local filesystem.
     pub const ATOMIC_RENAME: Self = Self(1 << 10);
+    /// Advisory process lock on one exact directory prefix.
+    pub const PREFIX_LOCK: Self = Self(1 << 11);
     /// Full local filesystem capability set for the current target platform.
     pub const LOCAL_DEFAULT: Self = {
         let base = Self::READ
@@ -184,6 +186,7 @@ impl fmt::Display for FsCapabilities {
             (Self::BLOCKING, "BLOCKING"),
             (Self::RANGE_READ, "RANGE_READ"),
             (Self::ATOMIC_RENAME, "ATOMIC_RENAME"),
+            (Self::PREFIX_LOCK, "PREFIX_LOCK"),
         ] {
             if self.contains(bit) {
                 parts.push(name);
@@ -336,7 +339,8 @@ impl FileOpenOptions {
 }
 
 pub use local::{
-    DirectIoFallbackEvent, FileHandle, FsMetricsSnapshot, LocalFileSystem, resolve_local_path,
+    DirectIoFallbackEvent, FileHandle, FileLock, FsMetricsSnapshot, LocalFileSystem,
+    resolve_local_path,
 };
 mod local;
 mod memory;
@@ -376,6 +380,13 @@ pub(crate) enum Publish<'a> {
 #[async_trait::async_trait]
 pub trait FileSystem: Send + Sync {
     fn capabilities(&self) -> FsCapabilities;
+
+    /// Acquire an exclusive advisory lock on the exact prefix, creating its
+    /// directory if needed. Contention returns WouldBlock. Run on an I/O worker.
+    fn try_lock(&self, _prefix: &str) -> std::io::Result<FileLock> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
     fn open(&self, _path: &str, _options: FileOpenOptions) -> Result<Arc<FileHandle>, BrewError> {
         Err(BrewError::unsupported("descriptor access unsupported"))
     }

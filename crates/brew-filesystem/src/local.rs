@@ -132,9 +132,10 @@ impl LocalFileSystem {
         default_direct_io: bool,
         align_bytes: usize,
     ) -> Result<Self, BrewError> {
-        if capabilities != capabilities.without(FsCapabilities::CONDITIONAL) {
+        let rooted = FsCapabilities::CONDITIONAL.union(FsCapabilities::PREFIX_LOCK);
+        if capabilities != capabilities.without(rooted) {
             return Err(BrewError::invalid_input(
-                "conditional writes require a rooted filesystem",
+                "conditional writes and prefix locks require a rooted filesystem",
             ));
         }
         if !align_bytes.is_power_of_two()
@@ -870,6 +871,7 @@ impl LocalFileSystem {
         inner.root = Some(root.canonicalize()?);
         inner.capabilities = FsCapabilities::READ
             .union(FsCapabilities::RANGE_READ)
+            .union(FsCapabilities::PREFIX_LOCK)
             .union(FsCapabilities::CONDITIONAL);
         probe_conditional_writes(&store).await?;
         Ok(store)
@@ -932,8 +934,27 @@ impl LocalFileSystem {
         Ok(version)
     }
 }
+
+/// Held until dropped or the process exits. Rooted mounts require exclusive
+/// control of the directory tree, including the lifetime of the locked inode.
+#[must_use = "dropping the guard releases the prefix lock"]
+#[derive(Debug)]
+pub struct FileLock {
+    _directory: File,
+}
+
 #[async_trait::async_trait]
 impl FileSystem for LocalFileSystem {
+    fn try_lock(&self, prefix: &str) -> std::io::Result<FileLock> {
+        let dir = self.path(prefix)?;
+        fs::create_dir_all(&dir)?;
+        // Lock the directory itself. Its inode is stable across publication
+        // and deletion of child objects, and unrelated prefixes never collide.
+        let file = File::open(dir)?;
+        file.try_lock()?;
+        Ok(FileLock { _directory: file })
+    }
+
     fn capabilities(&self) -> FsCapabilities {
         self.capabilities()
     }

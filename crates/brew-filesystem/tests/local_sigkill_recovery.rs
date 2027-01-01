@@ -1,10 +1,10 @@
 //! C9 tests process death only. A successful write can also land without an ACK.
 #![cfg(unix)]
 
-use brew_filesystem::{FileId, FileSystem, LocalFileSystem};
+use brew_filesystem::{FileId, FileSystem, FsCapabilities, LocalFileSystem};
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, ErrorKind, Write},
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, Stdio},
@@ -17,6 +17,7 @@ const CHILD_ROOT: &str = "BREW_TEST_C9_CHILD_ROOT";
 fn write_loop(root: &Path) {
     futures_executor::block_on(async {
         let store = LocalFileSystem::at(root).await.unwrap();
+        let _prefix = store.try_lock("objects").unwrap();
         let mut version = store
             .put_immutable("head", &0u64.to_le_bytes())
             .await
@@ -92,7 +93,8 @@ fn local_sigkill_recovery() {
                     n.to_le_bytes()
                 );
             }
-            // The killed process must not leave behind a held publication lock.
+            // SIGKILL releases both descriptor and publication locks.
+            drop(store.try_lock("objects").unwrap());
             store
                 .compare_and_swap("head", &head.meta.version, b"reopened")
                 .await
@@ -100,5 +102,50 @@ fn local_sigkill_recovery() {
             fs::remove_dir_all(root).unwrap();
         }
         fs::remove_dir(tmp).unwrap();
+    });
+}
+
+#[test]
+fn exact_prefix_excludes_other_processes() {
+    const PEER: &str = "BREW_PREFIX_LOCK_PEER";
+    futures_executor::block_on(async {
+        if let Some(root) = env::var_os(PEER) {
+            let peer = LocalFileSystem::at(root).await.unwrap();
+            assert_eq!(
+                peer.try_lock("db/a").unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            drop(peer.try_lock("db/b").unwrap());
+            return;
+        }
+
+        let root = env::temp_dir().join(FileId::new_v7().to_string());
+        let fs = LocalFileSystem::at(&root).await.unwrap();
+        assert!(fs.capabilities().contains(FsCapabilities::PREFIX_LOCK));
+        assert_eq!(
+            fs.try_lock("../other").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        let held = fs.try_lock("db/a").unwrap();
+        assert_eq!(
+            fs.try_lock("db/a").unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "exact_prefix_excludes_other_processes"])
+            .env(PEER, &root)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(fs.list("").await.unwrap().is_empty());
+        let tag = fs.put_immutable("db/a/head", b"one").await.unwrap();
+        fs.compare_and_swap("db/a/head", &tag, b"two")
+            .await
+            .unwrap();
+        assert_eq!(fs.list("db/a").await.unwrap(), ["db/a/head"]);
+        drop(held);
+        drop(fs.try_lock("db/a").unwrap());
+        fs::remove_dir_all(root).unwrap();
     });
 }

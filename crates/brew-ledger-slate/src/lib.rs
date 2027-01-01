@@ -2,6 +2,8 @@
 mod codec;
 mod fs;
 mod transaction;
+mod writer;
+use writer::Writer;
 
 use brew_common::{AttemptId, BrewError, BrewResult};
 use brew_filesystem::FileSystem;
@@ -11,7 +13,7 @@ use brew_ledger::{
 };
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
-use slatedb::{Db, DbTransaction, IsolationLevel, admin::Admin, config::Settings};
+use slatedb::{Db, DbTransaction, IsolationLevel, config::Settings};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -28,14 +30,21 @@ pub struct SlateLedger(Arc<Inner>);
 
 struct Inner {
     db: Db,
+    writer: Writer,
     // Concurrent commits share the barrier until durable. A new view takes
     // exclusive access only while pinning its native sequence, never across I/O.
     publication: RwLock<()>,
     failed: AtomicBool,
     closed: AtomicBool,
+    released: AtomicBool,
 }
 
 impl Inner {
+    async fn verify(&self) -> BrewResult<()> {
+        self.check()?;
+        self.writer.verify().await?;
+        self.check()
+    }
     fn check(&self) -> BrewResult<()> {
         if self.failed.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(BrewError::io_error(
@@ -49,15 +58,45 @@ impl Inner {
 impl SlateLedger {
     /// Initialize an empty prefix. Interrupted initialization requires explicit recovery.
     pub async fn create(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, true).await
+        Self::connect(fs, prefix, true, false).await
     }
     /// Open an initialized prefix without silently replacing missing storage.
     pub async fn open(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, false).await
+        Self::connect(fs, prefix, false, false).await
     }
-    async fn connect(fs: Arc<dyn FileSystem>, prefix: &str, create: bool) -> BrewResult<Self> {
+    /// Explicitly fence a remote owner. Stop legacy writers before first migration.
+    /// A local prefix lock cannot be stolen, even by this operation.
+    pub async fn takeover(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
+        Self::connect(fs, prefix, false, true).await
+    }
+    async fn connect(
+        fs: Arc<dyn FileSystem>,
+        prefix: &str,
+        create: bool,
+        takeover: bool,
+    ) -> BrewResult<Self> {
         let store: Arc<dyn ObjectStore> =
-            Arc::new(fs::SlateFileSystem::new(fs, prefix).map_err(io)?);
+            Arc::new(fs::SlateFileSystem::new(fs.clone(), prefix).map_err(io)?);
+        let lock = if fs
+            .capabilities()
+            .contains(brew_filesystem::FsCapabilities::PREFIX_LOCK)
+        {
+            let path = prefix.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || fs.try_lock(&path))
+                    .await
+                    .map_err(io)?
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::WouldBlock {
+                            BrewError::already_exists("Ledger prefix locked")
+                        } else {
+                            io(e)
+                        }
+                    })?,
+            )
+        } else {
+            None
+        };
         let marker = Path::from("IDENTITY");
         let identity = if create {
             if store.list(None).try_next().await.map_err(io)?.is_some() {
@@ -81,18 +120,11 @@ impl SlateLedger {
             if !id.starts_with(codec::FORMAT) || id.len() != codec::FORMAT.len() + 16 {
                 return Err(BrewError::corruption("unsupported Ledger identity"));
             }
-            if Admin::builder("db", store.clone())
-                .build()
-                .read_manifest(None)
-                .await
-                .map_err(io)?
-                .is_none()
-            {
-                return Err(BrewError::corruption("missing Ledger manifest"));
-            }
             id.to_vec()
         };
+        let (mut writer, epoch) = Writer::claim(store.clone(), lock, create, takeover).await?;
         let db = Db::builder("db", store)
+            .with_epoch_claim(epoch)
             .with_settings(Settings {
                 garbage_collector_options: None,
                 ..Default::default()
@@ -105,10 +137,11 @@ impl SlateLedger {
                 let handle = db.put(codec::ID, identity.as_slice()).await.map_err(io)?;
                 db.flush().await.map_err(io)?;
                 handle.await_durable().await.map_err(io)?;
+                writer.activate().await?;
             } else if db.get(codec::ID).await.map_err(io)?.as_deref() != Some(identity.as_slice()) {
                 return Err(BrewError::corruption("Ledger identity mismatch"));
             }
-            Ok(())
+            writer.verify().await
         }
         .await;
         if let Err(e) = init {
@@ -117,8 +150,10 @@ impl SlateLedger {
         }
         Ok(Self(Arc::new(Inner {
             db,
+            writer,
             publication: RwLock::new(()),
             closed: AtomicBool::new(false),
+            released: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         })))
     }
@@ -127,18 +162,27 @@ impl SlateLedger {
     pub async fn close(&self) -> BrewResult<()> {
         let _guard = self.0.publication.write().await;
         if self.0.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return if self.0.released.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(BrewError::io_error("Ledger release incomplete"))
+            };
         }
-        self.0.db.close().await.map_err(io)
+        self.0.db.close().await.map_err(io)?;
+        self.0.writer.release().await?;
+        self.0.released.store(true, Ordering::Release);
+        Ok(())
     }
 
     async fn pin(&self, isolation: IsolationLevel) -> BrewResult<DbTransaction> {
+        self.0.verify().await?;
         let _guard = self.0.publication.write().await;
         self.0.check()?;
         self.0.db.begin(isolation).map_err(io)
     }
 
     async fn view(&self, attempt: Option<AttemptId>) -> BrewResult<Transaction> {
+        self.0.verify().await?;
         let (txn, snapshot) = {
             let _guard = self.0.publication.write().await;
             self.0.check()?;

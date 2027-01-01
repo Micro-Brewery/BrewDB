@@ -30,6 +30,9 @@ async fn round_trip() {
     fs.put_immutable(&sibling, b"untouched").await.unwrap();
     let before = fs.http_attempts();
     let db = SlateLedger::create(fs.clone(), &prefix).await.unwrap();
+    // An independent client must observe the same ownership state.
+    let contender = Arc::new(S3FileSystem::from_env(&bucket).await.unwrap());
+    assert!(SlateLedger::open(contender.clone(), &prefix).await.is_err());
     let key = Key {
         namespace: Namespace::System,
         key: vec![0, 255],
@@ -48,13 +51,39 @@ async fn round_trip() {
     let Decision::Committed(revision) = txn.commit().await.unwrap() else {
         panic!("unexpected conflict")
     };
-    db.close().await.unwrap();
+    let mut stale = db.begin(AttemptId::from_u128(2)).await.unwrap();
+    stale.apply(key.clone(), WriteOp::Delete(revision)).unwrap();
+    let second = SlateLedger::takeover(contender, &prefix).await.unwrap();
+    assert!(db.get(&key).await.is_err());
+    assert!(stale.commit().await.is_err());
+    let _ = db.close().await;
+    assert!(SlateLedger::open(fs.clone(), &prefix).await.is_err());
+    assert_eq!(second.revision().await.unwrap(), Some(revision));
+    assert_eq!(
+        second.decision(AttemptId::from_u128(2)).await.unwrap(),
+        None
+    );
+    let mut update = second.begin(AttemptId::from_u128(3)).await.unwrap();
+    update
+        .apply(
+            key.clone(),
+            WriteOp::Put {
+                expected: Some(revision),
+                value: value.clone(),
+            },
+        )
+        .unwrap();
+    let Decision::Committed(latest) = update.commit().await.unwrap() else {
+        panic!("new owner cannot publish");
+    };
+    assert!(latest > revision);
+    second.close().await.unwrap();
     assert!(fs.http_attempts() > before);
     let db = SlateLedger::open(fs.clone(), &prefix).await.unwrap();
-    assert_eq!(db.revision().await.unwrap(), Some(revision));
+    assert_eq!(db.revision().await.unwrap(), Some(latest));
     let record = db.get(&key).await.unwrap().unwrap();
     assert_eq!(record.value, value);
-    assert_eq!(record.revision, Some(revision));
+    assert_eq!(record.revision, Some(latest));
     assert_eq!(
         db.decision(id).await.unwrap(),
         Some(Decision::Committed(revision))
