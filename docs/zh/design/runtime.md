@@ -546,13 +546,11 @@ Keg 内部使用 mimalloc 2（`v2`、`no_thp`）和系统原语。工作区构�
 
 `BufferManager` 专责缓存原生库 Cellar 的可重读物理块（`.vortex` 数据块、4 KiB 对齐主键 LSM-SST 块、Deletion Vector 与元数据 Blob 块）。为在高核数并发扫描下消除全局哈希表锁竞争，同时严格防止跨库、跨文件与同路径替换引发的串读，索引采用以下设计：
 
-- **全局唯一块键 `BlockId` 与物理文件标识 `FileId`（归属 `brew-filesystem`）**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
+- `brew-filesystem` 定义 `FileIdentity { file_id, file_version }`，`brew-runtime` 组合出块键。调用方仅可为相同不可变字节和分块布局复用身份。可独立修改的克隆和恢复副本须使用新 `FileId`，同路径替换须换 ID 或推进版本，禁止回退或复用旧版本。
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
-      pub db_id: DatabaseId,    // u128 (UUIDv7)
-      pub file_id: FileId,      // u128 (UUIDv7)
-      pub file_version: u64,    // 物理版本代号，兜底同路径文件替换
+      pub file: FileIdentity,
       pub block_index: u32,     // 文件内逻辑块序号
   }
   ```
@@ -613,7 +611,7 @@ BrewDB 同时服务于“高频主键点查 / 热时间窗口指标”与“大�
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32};
 use brew_common::{BrewError, QueryId};
-use crate::id::BlockId;
+use crate::buffer::BlockId;
 
 pub struct CachedBlockPin {
     manager: Arc<BufferManagerInner>,

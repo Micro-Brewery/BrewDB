@@ -1,6 +1,6 @@
 //! Table-relative metadata of immutable data files.
-use crate::TableMetadata;
-use brew_common::{BrewError, BrewResult, SequenceNumber, TableId};
+use crate::{SequenceNumber, TableId, TableMetadata};
+use brew_common::{BrewError, BrewResult};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 

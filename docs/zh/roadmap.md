@@ -164,7 +164,7 @@ flowchart LR
 
 1. **设计基线。** 以 [Workspace](design/workspace.md) 的目标依赖图和 [Catalog 契约](design/ledger-txn.md) 为准。M1.2 选择存储后端。M2.2 先确定 Catalog 语义，再设计 Ledger 映射。
 2. **Layer 0/1 跨并行流共享代码接口（M0 冻结）**：凡被多条并行工作流直接引用的公共类型、数据面与底层 Trait，均在 M0 一次性冻结为真实可编译 Rust 代码，零临时占位：
-   - **`M0.1`（`brew-common` 及 LCA 边界归位）**：冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、各目标 Crate 的 LCA 迁入契约与 8 条 CI 依赖护栏；
+   - **`M0.1`（`brew-common` 及 LCA 边界归位）**：冻结纯 `std` 零外部依赖的 4 种共享 ID、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、各目标 Crate 的 LCA 迁入契约与 8 条 CI 依赖护栏；
    - **`M0.2`（`brew-vector` 数据面）**：冻结 `VECTOR_SIZE = 8192`、三态 `Buffer<T>` 与 `BufferPin` 借用、`Validity`/`Live<'l>`、`Selection`、16B `StringView`、11 种 `#[non_exhaustive] Form`、物理 `Data`、无 Schema 热路径 `Chunk`（含 `validate_against(&brew_common::Schema)`）、`DictIdentity` 与最小构造，使 `brew-pipeline` 与 `brew-vortex` 自首日起直接面向真实类型编译；
    - **`M0.3`（`brew-runtime` / `brew-pipeline`）**：冻结 `WorkerPool`/`MemoryManager`/`BufferManager`/`IoManager` 资源底座 Trait 及 `Source`/`Operator`/`Sink`/`PipelineSchedule`/`TaskState`/`CancelToken` 执行骨架；
    - **`M0.4`（`brew-filesystem` Store C1–C9）**：冻结条件写存储原语 Trait（`put_immutable`/`If-Match` CAS/`probe_conditional_writes`）及 Store Contract（C1–C9）正/负例合规接口。
@@ -176,7 +176,7 @@ flowchart LR
 
 | 序号 | 成员 | 层级/类型 | 冻结机制 | 冻结入口 Slice | 冻结的核心对外接口（Trait / 类型 / Schema / 协议） |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `brew-common` | Layer 0 · `lib` | M0 冻结 | `M0.1` | 10 种跨层稳定 ID（含 `CommitNumber`/`SequenceNumber`）、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`） |
+| 1 | `brew-common` | Layer 0 · `lib` | M0 冻结 | `M0.1` | 4 种共享 ID、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`） |
 | 2 | `brew-vector` | Layer 0 · `lib` | M0 冻结 + 契约扩展 | `M0.2`（数据面）、`M3.1`（原语内核） | `M0.2` 冻结 `Vector`、11 种 `Form`、`Data`、无 Schema 热路径 `Chunk`（含 `validate_against(&brew_common::Schema)`）、`Buffer<T>`、`BufferPin`、`validate_vector_chunk_size`、`Validity`/`Live<'l>`、`Selection`、`StringView`、`DictIdentity`；`M3.1` 冻结 `for_each_layout!` 算子原语与字典校验内核 |
 | 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`BlockId`/`CachedBlockPin`、`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`、`FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
@@ -214,7 +214,7 @@ flowchart LR
 - **前置依赖**：无（首期起点）。
 - **核心交付内容**（依据 [workspace.md](design/workspace.md) 第 2–6 节）：
   - 初始化 `crates/`（19 个库）与 `bins/`（`brewdb`、`brewtap`）物理目录结构与根 `Cargo.toml` 共享依赖；
-  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{Snapshot, GenerationId, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-cellar::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
+  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 4 种共享 ID、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{Snapshot, GenerationId, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-cellar::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
   - 在 `xtask` 与 `deny.toml` 落地 8 条架构依赖护栏自动化校验脚本（基于 `cargo metadata --format-version 1` 与 `cargo-deny`）。
 - **强制自动化验收门禁**：
   - `cargo check --workspace --all-targets` 零警告通过；
@@ -227,7 +227,7 @@ flowchart LR
 - **核心交付内容**（依据 [vector-engine.md](design/vector-engine.md) 第 2–4 节与 [query-engine.md](design/query-engine.md) 第 4.4 节）：
   - 冻结 `VECTOR_SIZE = 8192`、`'static + Send + Sync` 三态 `Buffer<T>`（`Owned`/`Shared`/`Pinned` + 对齐安全校验 + `detach_pin()` + `BufferPin` 只读借用与精确单次记账辅助）；
   - 冻结三态 `Validity` + `Copy` 视图 `Live<'l>` + `normalize(len)`、双态延迟 `Selection`（64 行字位图 + `OnceLock<Vec<u32>>`）、统一 16B `StringView`（单 arena `u64` 偏移布局）、11 种 `#[non_exhaustive] Form`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered` 含 `fold_over_source = false`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、物理存储 `Data` 与 `Chunk`；
-  - 冻结 `DictIdentity` 码空间身份枚举（`Local`/`SharedValuesArc`/`CellarGlobal` 与 `is_code_space_compatible`）及最小安全构造/切片/元数据访问方法；**严格不含复杂表达式求值器、压缩态融合内核与重算子原语**（归属 `M3.1`），让 `brew-pipeline` 与 `brew-vortex` 从第一天起零占位直连真实数据面。
+  - 冻结 `DictIdentity` 码空间身份枚举（`Local`/`SharedValuesArc`/`Global` 与 `is_code_space_compatible`）及最小安全构造/切片/元数据访问方法；**严格不含复杂表达式求值器、压缩态融合内核与重算子原语**（归属 `M3.1`），让 `brew-pipeline` 与 `brew-vortex` 从第一天起零占位直连真实数据面。
 - **强制自动化验收门禁**（[vector-engine.md](design/vector-engine.md) 第 1.1、2、3 节与 [workspace.md](design/workspace.md) 第 5 节）：
   - `cargo tree -p brew-vector --edges normal` 严格校验 `brew-vector` 零 `brew-runtime`/`arrow`/`parquet`/网络库依赖；
   - 单元测试全覆盖 11 种 `Form` 与 `Chunk` 构造、`Buffer::Pinned` 非对齐拒收与 `detach_pin()` 归零、`Validity::normalize(len)` 自动坍缩、`Selection` 位图态零索引分配及 `DictIdentity::is_code_space_compatible` 正/负例边界。
@@ -406,7 +406,7 @@ flowchart LR
   - `brew-expr`：共享 `ExprArena` + 分阶段 `ColumnRef::{Bound,Input}` 与 `validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` + `last_use` 即时释放、多条件掩码融合（`MASK_FLOOR = 64`）、Tier-1 区间算术无溢出证明 `Fused` 融合内核（`BLOCK = 256`）、压缩穿透内核（`BitPacked`/`Dictionary`/`Rle`/`Fsst`/`Constant`）与双层 `Fallback` 慢路径观测。
 - **强制自动化验收门禁**（[vector-engine.md](design/vector-engine.md) 第 8 节第 1–6 项）：
   - 全部 11 种 `Form` × 4 种 `Selection` × 3 种 `Validity` 矩阵与强制 `Flat` 100% 逐行等价；
-  - 跨文件异构局部 `Dict`/`SHARED_DICT` 与同代 `CellarGlobal` 字典校验内核 100% 拦截非法码值直通；`COUNT(*)` 下 `Selection.indices` 零分配；`StringView` 含嵌入 `\0` 与非 UTF-8 BLOB 100% 等价；`Fused` 溢出回退与非融合报错/NULL 100% 等价；快路径双层 `Fallback` 计数严格为 `0`。
+  - 跨文件异构局部 `Dict`/`SHARED_DICT` 与同代 `Global` 字典校验内核 100% 拦截非法码值直通；`COUNT(*)` 下 `Selection.indices` 零分配；`StringView` 含嵌入 `\0` 与非 UTF-8 BLOB 100% 等价；`Fused` 溢出回退与非融合报错/NULL 100% 等价；快路径双层 `Fallback` 计数严格为 `0`。
 
 #### `M3.2` · SQL Parser、Binder、逻辑计划 IR 与 `system` Catalog 统一函数注册
 
@@ -647,7 +647,7 @@ M2.3 通过后可以启动。以下五项沿用原有的独立协议验收。ON.
 | Slice | PR 子项 | 交付范围与目标文件 | 对应设计章节 |
 | --- | --- | --- | --- |
 | `M0.1` | `PR-0.1a` Workspace 与依赖图门禁 | 根 `Cargo.toml`、`deny.toml`、21 个成员骨架目录（`crates/*` + `bins/*`）、`xtask` 依赖图与 feature 校验命令 | [workspace.md](design/workspace.md) 第 2、5、6 节 |
-| `M0.1` | `PR-0.1b` `brew-common` 核心契约与边界清理 | 10 种跨层 ID、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架与各 LCA 迁出契约落位 | [workspace.md](design/workspace.md) 第 4 节 |
+| `M0.1` | `PR-0.1b` `brew-common` 核心契约与边界清理 | 4 种共享 ID、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架与各 LCA 迁出契约落位 | [workspace.md](design/workspace.md) 第 4 节 |
 | `M0.2` | `PR-0.2a` `brew-vector` 缓冲区与基础布局 | `VECTOR_SIZE = 8192`、三态 `Buffer<T>`（对齐校验 + `detach_pin()` + `BufferPin` 借用）、三态 `Validity`/`Live<'l>`、`Selection` 与统一 16B `StringView` | [vector-engine.md](design/vector-engine.md) 第 2–4.1 节 |
 | `M0.2` | `PR-0.2b` 11 种 `Form`、`Chunk` 与 `DictIdentity` | 11 种 `#[non_exhaustive] Form`、物理 `Data`、`Vector`/`Chunk` 最小构造、`DictIdentity` 码空间契约及零 `brew-runtime` 依赖与单元门禁 | [vector-engine.md](design/vector-engine.md) 第 4.2–4.3 节、[query-engine.md](design/query-engine.md) 第 4.4 节 |
 | `M0.3` | `PR-0.3a` `WorkerPool` 与 `MemoryManager` | 同步 OS 线程池、3 级优先级与 Chase-Lev Deque、后台 25% 配额/让出；3 级预算树、`ThreadLocalSlab`、`transfer_to`、4 段水位 + 8% `ReservedHeadroom` | [runtime.md](design/runtime.md) 第 2、4 节 |

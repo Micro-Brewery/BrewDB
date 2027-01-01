@@ -1,8 +1,8 @@
 //! Immutable file lists. Manifest positions are local to a single leaf and
 //! never appear in row locators. Masking a file here hides the entire file,
 //! independent of deletion vectors for rows inside a live file.
-use crate::{DataFile, FileSeq, TableMetadata};
-use brew_common::{BrewError, BrewResult, TableId};
+use crate::{DataFile, FileSeq, TableId, TableMetadata};
+use brew_common::{BrewError, BrewResult};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -230,10 +230,10 @@ impl ManifestRoot {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        Column, GenerationId, PartitionField, PartitionSpec, PartitionTransform, SortOrder,
-        TableMetadataParts, TableSchema,
+        Column, ColumnId, GenerationId, PartitionField, PartitionSpec, PartitionTransform,
+        SequenceNumber, SortOrder, TableMetadataParts, TableSchema,
     };
-    use brew_common::{ColumnId, Field, LogicalType, SequenceNumber};
+    use brew_common::{Field, LogicalType};
     use std::num::NonZeroU64;
 
     pub(crate) fn table() -> TableMetadata {

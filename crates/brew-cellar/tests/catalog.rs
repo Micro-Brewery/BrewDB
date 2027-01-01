@@ -1,9 +1,6 @@
 //! In-process contract fixture. One mutex models the atomic publication point.
 use brew_cellar::*;
-use brew_common::{
-    AttemptId, BrewError, BrewResult, ColumnId, CommitNumber, ErrorKind, Field, LogicalType,
-    SequenceNumber, TableId,
-};
+use brew_common::{AttemptId, BrewError, BrewResult, ErrorKind, Field, LogicalType};
 use brew_txn::Decision;
 use std::collections::{BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};

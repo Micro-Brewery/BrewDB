@@ -1,9 +1,9 @@
 //! Versioned table definitions independent of SQL catalogs and storage backends.
 use brew_cellar::{
-    Column, PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder, TableMetadata,
-    TableMetadataParts, TableSchema, TtlSpec,
+    Column, ColumnId, PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder,
+    TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
 };
-use brew_common::{ColumnId, ErrorKind, Field, LogicalType, TableId, TimeUnit};
+use brew_common::{ErrorKind, Field, LogicalType, TimeUnit};
 
 const KEY: ColumnId = ColumnId::new(1);
 const CLOCK: ColumnId = ColumnId::new(2);
@@ -222,4 +222,72 @@ fn evolution_requires_total_order_preserving_conversions() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn table_id_roundtrip_and_ordering() {
+    assert_eq!(size_of::<TableId>(), size_of::<u128>());
+    assert_eq!(align_of::<TableId>(), align_of::<u128>());
+
+    let nil = TableId::nil();
+    assert!(nil.is_nil());
+    assert_eq!(nil.as_u128(), 0);
+    assert_eq!(nil.to_string(), "00000000-0000-0000-0000-000000000000");
+    assert_eq!(nil.to_string().parse::<TableId>().unwrap(), nil);
+
+    let id = TableId::new_v7();
+    assert!(!id.is_nil());
+    assert_eq!(id.version(), 7);
+    assert_eq!(id.variant(), 0b10);
+    assert!(id.timestamp_ms() > 1_700_000_000_000);
+
+    let bytes = id.to_bytes();
+    assert_eq!(TableId::from_bytes(bytes), id);
+    assert_eq!(TableId::from_u128(id.as_u128()), id);
+
+    let canonical = id.to_string();
+    assert_eq!(canonical.len(), 36);
+    assert_eq!(canonical.parse::<TableId>().unwrap(), id);
+    assert_eq!(
+        canonical.to_ascii_uppercase().parse::<TableId>().unwrap(),
+        id
+    );
+
+    let compact = canonical.replace('-', "");
+    assert_eq!(compact.len(), 32);
+    assert_eq!(compact.parse::<TableId>().unwrap(), id);
+
+    assert!("not-a-uuid".parse::<TableId>().is_err());
+    assert!(
+        "00000000_0000_0000_0000_000000000000"
+            .parse::<TableId>()
+            .is_err()
+    );
+    assert!(
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"
+            .parse::<TableId>()
+            .is_err()
+    );
+    let mut seq_ids = Vec::with_capacity(512);
+    for _ in 0..512 {
+        seq_ids.push(TableId::new_v7());
+    }
+    for pair in seq_ids.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "sequential UUIDv7 TableIds must be strictly increasing"
+        );
+    }
+}
+
+#[test]
+fn column_id_boundaries() {
+    assert_eq!(size_of::<ColumnId>(), size_of::<u32>());
+    let col = ColumnId::new(3);
+    assert_eq!(col.next_checked(), Some(ColumnId::new(4)));
+    assert_eq!(col.checked_add(10), Some(ColumnId::new(13)));
+    assert_eq!(col.checked_sub(3), Some(ColumnId::ZERO));
+    assert_eq!(col.checked_sub(4), None);
+    assert_eq!(ColumnId::MAX.next_checked(), None);
+    assert_eq!("3".parse::<ColumnId>().unwrap(), col);
 }

@@ -1,7 +1,9 @@
 //! Stable handle to a Cellar table.
 use crate::catalog::{committed_snapshot, unknown};
-use crate::{CellarCatalog, Commit, FileSeqRange, Snapshot, TableIdent, TableMetadata};
-use brew_common::{AttemptId, BrewError, BrewResult, CommitNumber, TableId};
+use crate::{
+    CellarCatalog, Commit, CommitNumber, FileSeqRange, Snapshot, TableId, TableIdent, TableMetadata,
+};
+use brew_common::{AttemptId, BrewError, BrewResult};
 use brew_txn::Decision;
 use std::{fmt, sync::Arc};
 

@@ -295,44 +295,13 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 
 为彻底杜绝跨文件或混合批次上的分组错并、连接错配与静默错误结果，查询引擎对所有字典编码直通算子（Hash Aggregation、Hash Join、`DISTINCT`、等价比较）强制执行以下 **`DictIdentity` 码空间安全契约**：
 
-```rust
-/// 字典码空间全局身份证明，随 Form::Dictionary 扫描元数据透传至执行算子。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DictIdentity {
-    /// 局部/单文件/RowGroup 字典（含单文件内 SHARED_DICT）：严禁跨不同实例直接合并码值。
-    Local { instance_id: u64 },
-    /// 同一进程内共享同一不可变 Arc<Vector> 值向量指针（同一字典对象克隆/切片）。
-    SharedValuesArc { values_ptr: usize },
-    /// Cellar 表列级全局字典 (global_dictionary_v1)：仅在同一 (TableId, ColumnId, dict_gen)
-    /// 且版本间严格只追加（append-only，前缀码完全同义）时跨文件码空间兼容。
-    CellarGlobal {
-        table_id: TableId,
-        column_id: ColumnId,
-        dict_generation: u64,
-        append_only_version: u64,
-    },
-}
-
-impl DictIdentity {
-    /// 判定两个批次的字典向量是否允许直接按整数码分组/哈希/连接（零解码直通）。
-    pub fn is_code_space_compatible(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::SharedValuesArc { values_ptr: a }, Self::SharedValuesArc { values_ptr: b }) => a == b,
-            (
-                Self::CellarGlobal { table_id: t1, column_id: c1, dict_generation: g1, .. },
-                Self::CellarGlobal { table_id: t2, column_id: c2, dict_generation: g2, .. },
-            ) => t1 == t2 && c1 == c2 && g1 == g2,
-            _ => false,
-        }
-    }
-}
-```
+参见 [DictIdentity](../../../crates/brew-vector/src/dict.rs)。局部字典不可跨批合并。进程内共享字典必须指向同一个存活的值向量。全局字典使用 `Global { dict_id: DictId, append_only_version: u64 }`，仅在非空 ID 相同、各版本保持原有码值映射时共享编码空间。
 
 执行层强制守卫规则（四条缺一不可）：
 
 1. **严禁仅凭 `is_stable == true` 合并码值**：`brew-vector` 的 `Form::Dictionary { codes, values, is_stable }` 中 `is_stable` 仅保证单字典实例内部码值唯一且语义稳定，**禁止**任何算子仅凭 `is_stable == true` 跳过 `DictIdentity` 校验直接按码分组、哈希或连接；
 2. **双条件同时满足方可直通**：跨多文件或多批次执行字典码直通分组/连接前，必须同时校验 ① `DictIdentity::is_code_space_compatible` 返回 `true`（共享同一不可变 `Arc<Vector>`，或由 Cellar 扫描层出具同一表列同代 `global_dictionary_v1` 且版本只追加的证明），且 ② SQL 相等性与码相等性严格一致（例如无不区分大小写/特殊排序规则破坏码唯一性，且 `NULL` 独立按算子语义处理）；
-3. **异构或混合批次自动安全降级**：一旦遇到来自不同 `.vortex` 文件的局部 `Dict` / `SHARED_DICT`、跨不同 `dict_generation` 的全局字典、或混合了 Mem-tier / Head Log 内联行的 `StringView`/`Flat` 批次，算子必须在进入哈希表前**自动退化**为以下两种安全路径之一：
+3. **异构或混合批次自动安全降级**：一旦遇到来自不同 `.vortex` 文件的局部 `Dict` / `SHARED_DICT`、跨不同 `DictId` 的全局字典、或混合了 Mem-tier / Head Log 内联行的 `StringView`/`Flat` 批次，算子必须在进入哈希表前**自动退化**为以下两种安全路径之一：
    - **标准值解码路径**：解码为 `StringView`/`Flat` 按实际值哈希与比对；
    - **统一重编码路径（Unified Re-encoding）**：针对高重复多文件局部字典，将每个新文件的局部字典值向量先批量查表映射为算子私有统一字典码表（每个唯一字符串仅查一次字典而非每行查一次），再按统一码分组/连接；
 4. **有序算子禁用码序**：字典码分配顺序不代表值字典序，`ORDER BY`、`MIN`/`MAX`（除非验证字典值有序）与范围连接绝不可直接比较整数码值。

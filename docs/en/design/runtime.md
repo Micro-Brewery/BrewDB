@@ -546,13 +546,11 @@ With `keg`, the shared `MemoryManager` can request cleanup after synchronous rec
 
 `BufferManager` caches rereadable physical blocks for native Cellar databases (`.vortex` data blocks, 4 KiB-aligned primary-key LSM-SST blocks, Deletion Vector and metadata blob blocks). To eliminate global hash-table lock contention on high-core servers while strictly preventing cross-database, cross-file, or same-path file-replacement stale reads, the index uses:
 
-- **Globally unique `BlockId` and physical `FileId` (owned by `brew-filesystem`):** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
+- `brew-filesystem` defines `FileIdentity { file_id, file_version }`. Runtime adds a block index. Callers may share an identity only for identical immutable bytes and block layout. Mint a fresh `FileId` for independently writable clones and restores. For replacement at the same path, change the ID or advance the version without rollback or reuse.
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
-      pub db_id: DatabaseId,    // u128 (UUIDv7)
-      pub file_id: FileId,      // u128 (UUIDv7)
-      pub file_version: u64,    // Physical generation safeguarding path-reuse scenarios
+      pub file: FileIdentity,
       pub block_index: u32,     // In-file logical block index
   }
   ```
@@ -613,7 +611,7 @@ To support zero-copy `brew-vector` scan borrowing while preventing a single quer
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32};
 use brew_common::{BrewError, QueryId};
-use crate::id::BlockId;
+use crate::buffer::BlockId;
 
 pub struct CachedBlockPin {
     manager: Arc<BufferManagerInner>,

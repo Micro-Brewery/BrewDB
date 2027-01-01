@@ -1,9 +1,9 @@
 //! Logical state transitions are independent of the Catalog and physical leaf layout.
 use brew_cellar::{
-    Action, Column, Commit, DataFile, FileSeq, GenerationId, PartitionSpec, SortOrder,
-    TableMetadata, TableMetadataParts, TableSchema, TableState,
+    Action, Column, ColumnId, Commit, CommitNumber, DataFile, FileSeq, GenerationId, PartitionSpec,
+    SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts, TableSchema, TableState,
 };
-use brew_common::{AttemptId, ColumnId, CommitNumber, Field, LogicalType, SequenceNumber, TableId};
+use brew_common::{AttemptId, Field, LogicalType};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -371,4 +371,37 @@ fn metadata_changes_cannot_reassign_reserved_ids_or_destroy_layout_history() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn commit_and_sequence_number_boundaries_and_isolation() {
+    use std::any::TypeId;
+    assert_eq!(size_of::<CommitNumber>(), size_of::<u64>());
+    assert_eq!(size_of::<SequenceNumber>(), size_of::<i64>());
+    assert_ne!(TypeId::of::<CommitNumber>(), TypeId::of::<SequenceNumber>());
+    let c0 = CommitNumber::ZERO;
+    let c1 = c0.next_checked().unwrap();
+    assert_eq!(c1.get(), 1);
+    assert_eq!(c1.checked_add(9), Some(CommitNumber::new(10)));
+    assert_eq!(c1.checked_sub(1), Some(CommitNumber::ZERO));
+    assert_eq!(c0.checked_sub(1), None);
+    assert_eq!(CommitNumber::MAX.next_checked(), None);
+    assert_eq!("42".parse::<CommitNumber>().unwrap(), CommitNumber::new(42));
+    assert!("-1".parse::<CommitNumber>().is_err());
+
+    let s_neg = SequenceNumber::new(-5);
+    let s0 = SequenceNumber::ZERO;
+    let s1 = s0.next_checked().unwrap();
+    assert!(s_neg < s0 && s0 < s1);
+    assert!(!s_neg.is_valid_row_seq());
+    assert!(!s_neg.is_valid_high_water());
+    assert!(!s0.is_valid_row_seq());
+    assert!(s0.is_valid_high_water());
+    assert!(s1.is_valid_row_seq());
+    assert!(s1.is_valid_high_water());
+    assert_eq!(s1.checked_add(9), Some(SequenceNumber::new(10)));
+    assert_eq!(s1.checked_sub(1), Some(SequenceNumber::ZERO));
+    assert_eq!(SequenceNumber::MAX.next_checked(), None);
+    assert_eq!(SequenceNumber::MIN.checked_sub(1), None);
+    assert_eq!("-5".parse::<SequenceNumber>().unwrap(), s_neg);
 }

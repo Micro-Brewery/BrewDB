@@ -6,14 +6,14 @@
 //! - [`FileId`] is a strongly-typed RFC 9562 UUIDv7 local physical file identifier.
 //! - [`LocalFileSystem::open`] validates backend [`FsCapabilities`] **before** performing any
 //!   `create`, `truncate`, or `write` side effect.
-//! - [`FileHandle`] binds its [`FileIdentity`] (`DatabaseId`, `FileId`, `file_version`) and
+//! - [`FileHandle`] binds its [`FileIdentity`] (`FileId`, `file_version`) and
 //!   underlying OS descriptor at open time, isolating in-flight I/O from path replacements.
 //! - On Linux, `O_DIRECT` is probed at open time (and monitored at I/O time); unsupported
 //!   filesystems such as `tmpfs` (`/dev/shm`) or `OverlayFS` (`EINVAL`) automatically degrade
 //!   to Buffered I/O with recorded metrics and structured fallback diagnostics, plus
 //!   `posix_fadvise(POSIX_FADV_DONTNEED)` support to curb OS Page Cache growth.
 
-use brew_common::{BrewError, DatabaseId};
+use brew_common::BrewError;
 use std::{
     fmt,
     io::{Error, ErrorKind},
@@ -51,12 +51,12 @@ brew_common::define_uuid_v7_id!(
 
 /// Physical file identity bound to a [`FileHandle`] at open time (`runtime.md` §6.1).
 ///
-/// Pairing `db_id`, `file_id`, and `file_version` prevents stale reads across database
-/// recreations or same-path atomic file replacements.
+/// Callers may share a non-nil identity only for identical immutable bytes with the
+/// same block layout. Allocate a fresh FileId for independent copies, including
+/// writable clones and restores. On replacement, change the ID or advance the
+/// version without ever reusing an old pair. Paths alone do not establish identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
-    /// Owning database identifier.
-    pub db_id: DatabaseId,
     /// Immutable physical file identifier.
     pub file_id: FileId,
     /// Monotonic physical version tag guarding against same-path replacement.
@@ -66,9 +66,8 @@ pub struct FileIdentity {
 impl FileIdentity {
     /// Creates a new [`FileIdentity`].
     #[inline]
-    pub const fn new(db_id: DatabaseId, file_id: FileId, file_version: u64) -> Self {
+    pub const fn new(file_id: FileId, file_version: u64) -> Self {
         Self {
-            db_id,
             file_id,
             file_version,
         }

@@ -1,4 +1,4 @@
-//! Strongly-typed cross-layer stable identifiers for BrewDB (10 types in `brew-common`).
+//! Strongly-typed cross-layer stable identifiers for BrewDB.
 //!
 //! Design invariants (from `docs/zh/design/workspace.md` Section 4.1):
 //! - Global entities and cross-layer objects use 128-bit RFC 9562 UUIDv7
@@ -6,18 +6,10 @@
 //!   generated via lock-free atomic timestamp/counter state and `thread_local!` entropy.
 //! - **`TxnId` intentionally does NOT implement `PartialOrd` or `Ord`** so it
 //!   can never be mistakenly compared for MVCC / row visibility ordering.
-//! - **`CommitNumber` (`u64`, dense per-Head-Log) and `SequenceNumber` (`i64`,
-//!   sparse per-table) are strictly isolated types** with no implicit
-//!   conversions or cross-type comparisons.
-//! - Local storage/runtime IDs live in their respective LCA crates:
-//!   `FileId` (`brew-filesystem`), `BlockId` (`brew-runtime`), `LeaseGeneration` (`brew-cellar`),
-//!   and `WriteId`/`FileSeq` (`brew-cellar`).
-
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -300,24 +292,6 @@ define_uuid_v7_id!(
 );
 
 define_uuid_v7_id!(
-    /// Globally unique stable schema identifier (UUIDv7).
-    SchemaId,
-    ordered = true
-);
-
-define_uuid_v7_id!(
-    /// Globally unique stable table or view identifier (UUIDv7).
-    TableId,
-    ordered = true
-);
-
-define_uuid_v7_id!(
-    /// Globally unique stable user account identifier (UUIDv7).
-    UserId,
-    ordered = true
-);
-
-define_uuid_v7_id!(
     /// Globally unique query identifier (UUIDv7, OpenTelemetry TraceID compatible).
     QueryId,
     ordered = true
@@ -327,8 +301,7 @@ define_uuid_v7_id!(
     /// Globally unique transaction identity for 2PC paths and idempotency (UUIDv7).
     ///
     /// Intentionally does **not** implement `PartialOrd` or `Ord`: `TxnId` must
-    /// never be compared to determine visibility order. Use [`SequenceNumber`]
-    /// for row visibility and [`CommitNumber`] for Head Log ordering.
+    /// never be compared to determine visibility order.
     ///
     /// ```compile_fail
     /// use brew_common::TxnId;
@@ -341,223 +314,7 @@ define_uuid_v7_id!(
 );
 
 define_uuid_v7_id!(
-    /// Globally unique Head CAS attempt identifier for overflow keys and uncertain-write resolution (UUIDv7).
+    /// Stable identity of one commit attempt for idempotency and outcome resolution (UUIDv7).
     AttemptId,
     ordered = true
 );
-
-/// Stable per-table column identifier (aligned with Iceberg Field ID).
-///
-/// Preserved across column renames and reorders; never reused after drop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(transparent)]
-pub struct ColumnId(u32);
-
-impl ColumnId {
-    /// Zero sentinel column identifier.
-    pub const ZERO: Self = Self(0);
-    /// Maximum representable column identifier.
-    pub const MAX: Self = Self(u32::MAX);
-
-    #[inline]
-    pub const fn new(value: u32) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn next_checked(self) -> Option<Self> {
-        self.checked_add(1)
-    }
-
-    #[inline]
-    pub const fn checked_add(self, rhs: u32) -> Option<Self> {
-        match self.0.checked_add(rhs) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn checked_sub(self, rhs: u32) -> Option<Self> {
-        match self.0.checked_sub(rhs) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for ColumnId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for ColumnId {
-    type Err = BrewError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<u32>()
-            .map(Self)
-            .map_err(|e| BrewError::invalid_input(format!("invalid ColumnId `{s}`: {e}")))
-    }
-}
-
-/// Dense, strictly monotonic per-Head-Log commit number (`commit`).
-///
-/// Increments by exactly `+1` on every accepted Head CAS. Strictly isolated from
-/// [`SequenceNumber`] (`seq`): neither implicit conversion nor comparison between
-/// `CommitNumber` and `SequenceNumber` is permitted.
-///
-/// ```compile_fail
-/// use brew_common::{CommitNumber, SequenceNumber};
-/// let c = CommitNumber::new(1);
-/// let s = SequenceNumber::new(1);
-/// let _ = c == s;
-/// ```
-///
-/// ```compile_fail
-/// use brew_common::{CommitNumber, SequenceNumber};
-/// let c = CommitNumber::new(1);
-/// let _s: SequenceNumber = c.into();
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(transparent)]
-pub struct CommitNumber(u64);
-
-impl CommitNumber {
-    /// Initial commit number before any record is committed.
-    pub const ZERO: Self = Self(0);
-    /// Maximum representable commit number.
-    pub const MAX: Self = Self(u64::MAX);
-
-    #[inline]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn next_checked(self) -> Option<Self> {
-        self.checked_add(1)
-    }
-
-    #[inline]
-    pub const fn checked_add(self, rhs: u64) -> Option<Self> {
-        match self.0.checked_add(rhs) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn checked_sub(self, rhs: u64) -> Option<Self> {
-        match self.0.checked_sub(rhs) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for CommitNumber {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for CommitNumber {
-    type Err = BrewError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<u64>()
-            .map(Self)
-            .map_err(|e| BrewError::invalid_input(format!("invalid CommitNumber `{s}`: {e}")))
-    }
-}
-
-/// Sparse, strictly monotonic per-table logical sequence number (`seq`).
-///
-/// Allocated during write buffering for row visibility, deletion vectors, and
-/// compaction/bake cutoffs; background maintenance never allocates a new `seq`.
-/// Valid committed data rows strictly satisfy `seq > 0` ([`Self::is_valid_row_seq`]);
-/// an empty table has high-water mark `SequenceNumber::ZERO` (`0`).
-/// Strictly isolated from [`CommitNumber`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(transparent)]
-pub struct SequenceNumber(i64);
-
-impl SequenceNumber {
-    /// Zero sequence number (initial empty table high-water mark; NOT a valid data row `seq`).
-    pub const ZERO: Self = Self(0);
-    /// Minimum representable sequence number.
-    pub const MIN: Self = Self(i64::MIN);
-    /// Maximum representable sequence number.
-    pub const MAX: Self = Self(i64::MAX);
-
-    #[inline]
-    pub const fn new(value: i64) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(self) -> i64 {
-        self.0
-    }
-
-    /// Returns `true` iff this sequence number is a valid positive row/delete sequence (`> 0`).
-    #[inline]
-    pub const fn is_valid_row_seq(self) -> bool {
-        self.0 > 0
-    }
-
-    /// Returns `true` iff this sequence number is a valid snapshot high-water mark (`>= 0`).
-    #[inline]
-    pub const fn is_valid_high_water(self) -> bool {
-        self.0 >= 0
-    }
-
-    #[inline]
-    pub const fn next_checked(self) -> Option<Self> {
-        self.checked_add(1)
-    }
-
-    #[inline]
-    pub const fn checked_add(self, rhs: i64) -> Option<Self> {
-        match self.0.checked_add(rhs) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-
-    #[inline]
-    pub const fn checked_sub(self, rhs: i64) -> Option<Self> {
-        match self.0.checked_sub(rhs) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for SequenceNumber {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for SequenceNumber {
-    type Err = BrewError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<i64>()
-            .map(Self)
-            .map_err(|e| BrewError::invalid_input(format!("invalid SequenceNumber `{s}`: {e}")))
-    }
-}

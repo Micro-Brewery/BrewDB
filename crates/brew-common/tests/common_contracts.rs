@@ -1,6 +1,5 @@
 //! Comprehensive contract tests for `brew-common` (IDs, LogicalType, BrewError, dotted Config).
 
-use std::any::TypeId;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashSet};
 use std::error::Error as _;
@@ -10,10 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{
-    AttemptId, BrewError, ByteSize, ColumnId, CommitNumber, ConfigEntry, ConfigMutability,
-    ConfigOptions, ConfigSource, ConfigStore, DatabaseId, ErrorKind, ErrorStage, Field,
-    LogicalType, QueryId, Ratio, Schema, SchemaId, SequenceNumber, SessionConfigOverrides,
-    StorageLocation, StructField, TableConfigOverrides, TableId, TimeUnit, TxnId, UserId,
+    AttemptId, BrewError, ByteSize, ConfigEntry, ConfigMutability, ConfigOptions, ConfigSource,
+    ConfigStore, DatabaseId, ErrorKind, ErrorStage, Field, LogicalType, QueryId, Ratio, Schema,
+    SessionConfigOverrides, StorageLocation, StructField, TableConfigOverrides, TimeUnit, TxnId,
     config_namespace, dotted_key_to_env_var, env_var_to_dotted_key, is_valid_sqlstate,
 };
 
@@ -24,7 +22,7 @@ fn hash_of<T: Hash>(value: &T) -> u64 {
 }
 
 #[test]
-fn retained_seven_uuid_v7_ids_layout_roundtrip_and_rfc_fields() {
+fn shared_uuid_v7_ids_layout_roundtrip_and_rfc_fields() {
     macro_rules! check_uuid_id {
         ($ty:ty) => {{
             assert_eq!(size_of::<$ty>(), size_of::<u128>());
@@ -75,9 +73,6 @@ fn retained_seven_uuid_v7_ids_layout_roundtrip_and_rfc_fields() {
     }
 
     check_uuid_id!(DatabaseId);
-    check_uuid_id!(SchemaId);
-    check_uuid_id!(TableId);
-    check_uuid_id!(UserId);
     check_uuid_id!(QueryId);
     check_uuid_id!(TxnId);
     check_uuid_id!(AttemptId);
@@ -87,12 +82,12 @@ fn retained_seven_uuid_v7_ids_layout_roundtrip_and_rfc_fields() {
 fn lock_free_uuid_v7_uniqueness_and_monotonicity_under_concurrency() {
     let mut seq_ids = Vec::with_capacity(512);
     for _ in 0..512 {
-        seq_ids.push(TableId::new_v7());
+        seq_ids.push(DatabaseId::new_v7());
     }
     for pair in seq_ids.windows(2) {
         assert!(
             pair[0] < pair[1],
-            "sequential UUIDv7 TableIds must be strictly increasing"
+            "sequential UUIDv7 DatabaseIds must be strictly increasing"
         );
     }
 
@@ -113,48 +108,6 @@ fn lock_free_uuid_v7_uniqueness_and_monotonicity_under_concurrency() {
         }
     }
     assert_eq!(all.len(), 2000);
-}
-
-#[test]
-fn scalar_ids_arithmetic_guards_and_commit_vs_sequence_isolation() {
-    assert_eq!(size_of::<ColumnId>(), size_of::<u32>());
-    assert_eq!(size_of::<CommitNumber>(), size_of::<u64>());
-    assert_eq!(size_of::<SequenceNumber>(), size_of::<i64>());
-    assert_ne!(TypeId::of::<CommitNumber>(), TypeId::of::<SequenceNumber>());
-
-    let col = ColumnId::new(3);
-    assert_eq!(col.next_checked(), Some(ColumnId::new(4)));
-    assert_eq!(col.checked_add(10), Some(ColumnId::new(13)));
-    assert_eq!(col.checked_sub(3), Some(ColumnId::ZERO));
-    assert_eq!(col.checked_sub(4), None);
-    assert_eq!(ColumnId::MAX.next_checked(), None);
-    assert_eq!("3".parse::<ColumnId>().unwrap(), col);
-
-    let c0 = CommitNumber::ZERO;
-    let c1 = c0.next_checked().unwrap();
-    assert_eq!(c1.get(), 1);
-    assert_eq!(c1.checked_add(9), Some(CommitNumber::new(10)));
-    assert_eq!(c1.checked_sub(1), Some(CommitNumber::ZERO));
-    assert_eq!(c0.checked_sub(1), None);
-    assert_eq!(CommitNumber::MAX.next_checked(), None);
-    assert_eq!("42".parse::<CommitNumber>().unwrap(), CommitNumber::new(42));
-    assert!("-1".parse::<CommitNumber>().is_err());
-
-    let s_neg = SequenceNumber::new(-5);
-    let s0 = SequenceNumber::ZERO;
-    let s1 = s0.next_checked().unwrap();
-    assert!(s_neg < s0 && s0 < s1);
-    assert!(!s_neg.is_valid_row_seq());
-    assert!(!s_neg.is_valid_high_water());
-    assert!(!s0.is_valid_row_seq());
-    assert!(s0.is_valid_high_water());
-    assert!(s1.is_valid_row_seq());
-    assert!(s1.is_valid_high_water());
-    assert_eq!(s1.checked_add(9), Some(SequenceNumber::new(10)));
-    assert_eq!(s1.checked_sub(1), Some(SequenceNumber::ZERO));
-    assert_eq!(SequenceNumber::MAX.next_checked(), None);
-    assert_eq!(SequenceNumber::MIN.checked_sub(1), None);
-    assert_eq!("-5".parse::<SequenceNumber>().unwrap(), s_neg);
 }
 
 #[test]
@@ -195,16 +148,14 @@ fn error_kind_unified_fenced_source_chain_display_and_sqlstate_validation() {
     assert_eq!(ErrorKind::Binding.sqlstate(), "42P01");
     assert_eq!(ErrorKind::NotFound.sqlstate(), "42704");
 
-    // Display includes query_id, txn_id, attempt_id, table_ids, object_key, and context
+    // Display includes query_id, txn_id, attempt_id, object_key, and context
     let qid = QueryId::new_v7();
     let txn_id = TxnId::new_v7();
     let attempt_id = AttemptId::new_v7();
-    let t1 = TableId::new_v7();
-    let t2 = TableId::new_v7();
     let unknown = BrewError::commit_outcome_unknown(txn_id, Some(attempt_id), "head CAS timed out")
         .with_query_id(qid)
-        .with_table_id(t1)
-        .with_table_id(t2)
+        .with_context("object=orders")
+        .with_context("object=items")
         .with_object_key("tables/orders/head")
         .with_context("while committing orders");
     assert!(!unknown.is_retryable());
@@ -212,7 +163,8 @@ fn error_kind_unified_fenced_source_chain_display_and_sqlstate_validation() {
     assert!(rendered.contains(&format!("query_id={qid}")));
     assert!(rendered.contains(&format!("txn_id={txn_id}")));
     assert!(rendered.contains(&format!("attempt_id={attempt_id}")));
-    assert!(rendered.contains(&format!("tables={t1},{t2}")));
+    assert!(rendered.contains("object=orders"));
+    assert!(rendered.contains("object=items"));
     assert!(rendered.contains("object=tables/orders/head"));
     assert!(rendered.contains("while committing orders"));
 

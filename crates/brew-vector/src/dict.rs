@@ -7,8 +7,8 @@
 //! - Direct cross-batch / cross-file grouping, hashing, or joining by integer code is
 //!   permitted **only** when BOTH:
 //!   1. [`DictIdentity::is_code_space_compatible`] returns `true` (same live in-process
-//!      immutable `Arc<Vector>` proven via [`SharedDictValuesId`], OR same Cellar
-//!      `(table_id, column_id, dict_generation)` append-only `global_dictionary_v1`); AND
+//!      immutable `Arc<Vector>` proven via [`SharedDictValuesId`], or same non-nil
+//!      [`DictId`] for one append-only code space); AND
 //!   2. Both dictionary instances satisfy code stability (`is_stable == true`) and operator
 //!      SQL equality semantics.
 //! - Mixed Mem-tier / Head-Log inline `Flat`/`StringView` batches or heterogeneous local
@@ -19,7 +19,7 @@ use std::fmt;
 use std::ptr;
 use std::sync::{Arc, Weak};
 
-use brew_common::{BrewError, ColumnId, TableId};
+use brew_common::BrewError;
 
 use crate::buffer::Buffer;
 use crate::vector::Vector;
@@ -91,6 +91,14 @@ impl PartialEq for SharedDictValuesId {
     }
 }
 
+brew_common::define_uuid_v7_id!(
+    /// Stable identity of one append-only dictionary generation.
+    /// Producers persist the ID across appends and issue a fresh ID when
+    /// rebuilding, reassigning codes or forking independently writable copies.
+    DictId,
+    ordered = false
+);
+
 /// Global code-space provenance proof attached to [`crate::Form::Dictionary`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum DictIdentity {
@@ -100,14 +108,9 @@ pub enum DictIdentity {
     Local { instance_id: u64 },
     /// Live in-process shared immutable `Arc<Vector>` dictionary values (cloned/sliced batch).
     SharedValuesArc(SharedDictValuesId),
-    /// Cellar table-column global dictionary (`global_dictionary_v1`).
-    ///
-    /// Cross-file code-space compatible **only** within the exact same
-    /// `(table_id, column_id, dict_generation)` where versions are strictly append-only.
-    CellarGlobal {
-        table_id: TableId,
-        column_id: ColumnId,
-        dict_generation: u64,
+    /// Versions sharing this ID must preserve all existing code mappings.
+    Global {
+        dict_id: DictId,
         append_only_version: u64,
     },
 }
@@ -125,18 +128,11 @@ impl DictIdentity {
         Self::SharedValuesArc(SharedDictValuesId::new(values))
     }
 
-    /// Constructs a Cellar table-column global dictionary identity (`global_dictionary_v1`).
+    /// Identifies an append-only version. A nil ID disables direct code merging.
     #[inline]
-    pub const fn cellar_global(
-        table_id: TableId,
-        column_id: ColumnId,
-        dict_generation: u64,
-        append_only_version: u64,
-    ) -> Self {
-        Self::CellarGlobal {
-            table_id,
-            column_id,
-            dict_generation,
+    pub const fn global(dict_id: DictId, append_only_version: u64) -> Self {
+        Self::Global {
+            dict_id,
             append_only_version,
         }
     }
@@ -146,29 +142,17 @@ impl DictIdentity {
     ///
     /// - `SharedValuesArc` vs `SharedValuesArc`: compatible iff both handles are live
     ///   (`strong_count > 0`) and reference the exact same `Arc<Vector>` allocation.
-    /// - `CellarGlobal` vs `CellarGlobal`: compatible iff `(table_id, column_id, dict_generation)`
-    ///   are identical (different `append_only_version` values within the same generation remain
-    ///   compatible because append-only versions preserve all prefix code mappings).
+    /// - Global versions are compatible iff their non-nil IDs match.
+    ///   Appending entries preserves the mappings for all earlier codes.
     /// - All other pairs (including `Local` vs `Local`, even with equal `instance_id` or
     ///   `is_stable == true`) return `false`.
     #[inline]
     pub fn is_code_space_compatible(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::SharedValuesArc(a), Self::SharedValuesArc(b)) => a.is_same_live(b),
-            (
-                Self::CellarGlobal {
-                    table_id: t1,
-                    column_id: c1,
-                    dict_generation: g1,
-                    ..
-                },
-                Self::CellarGlobal {
-                    table_id: t2,
-                    column_id: c2,
-                    dict_generation: g2,
-                    ..
-                },
-            ) => t1 == t2 && c1 == c2 && g1 == g2,
+            (Self::Global { dict_id: a, .. }, Self::Global { dict_id: b, .. }) => {
+                !a.is_nil() && a == b
+            }
             _ => false,
         }
     }

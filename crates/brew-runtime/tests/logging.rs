@@ -8,7 +8,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use brew_common::{ConfigOptions, DatabaseId, MetricValue, MetricsRegistry, QueryId, debug, info};
+use brew_common::{ConfigOptions, MetricValue, MetricsRegistry, QueryId, debug, info};
 use brew_filesystem::{FileId, FileIdentity, FsCapabilities, LocalFileSystem};
 use brew_runtime::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
 use brew_runtime::logging::{LogConfig, RuntimeLogger};
@@ -139,7 +139,7 @@ fn log_from_io_completion() {
         4096,
     )
     .unwrap();
-    let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+    let id = FileIdentity::new(FileId::new_v7(), 1);
     let open = || {
         fs.open(
             path.to_str().unwrap(),

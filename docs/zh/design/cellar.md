@@ -14,7 +14,7 @@
 M2.1c 在 [catalog.rs](../../../crates/brew-cellar/src/catalog.rs) 定义可动态分发的异步 `CellarCatalog`。测试使用私有内存适配器。真实持久化与崩溃恢复分别由后续托管和独立实现验收。
 
 - **分段身份**。`NamespaceIdent` 是非空名称段序列。`["a.b"]` 与 `["a", "b"]` 不同。根枚举使用 `None`，每次只返回直接子级。`TableIdent` 另存表名。SQL 解析、大小写和托管层级限制归 BrewDB。首版仅允许重命名或删除空命名空间。
-- **表句柄**。[Table](../../../crates/brew-cellar/src/table.rs) 保存打开时的名称、稳定 `TableId` 和共享 Catalog。创建和打开先解析身份，后续按 ID 访问。改名不会使句柄转向其他表。同名重建必须分配新 ID，按名删除和改名须同时匹配预期 ID。
+- **表句柄**。[Table](../../../crates/brew-cellar/src/table.rs) 保存打开时的名称、稳定 `TableId` 和共享 Catalog。创建和打开先解析身份，后续按 ID 访问。改名不会使句柄转向其他表。同名重建必须分配新 ID，按名删除和改名须同时匹配预期 ID。 托管模式由 `BrewCatalog` 显式映射 SQL 表和列身份到 Cellar。原生建表可以复用 UUID 值，两侧保留独立类型。
 - **版本**。[Snapshot](../../../crates/brew-cellar/src/snapshot.rs) 固定一份 `Arc<TableState>`。最新读取按 Catalog 一致性策略选取版本，指定提交号只能返回该版本。不可用时返回错误。读取旧版本不能从当前时间重新开始计算保留期，后端须证明原文件仍受保护。克隆共享本地 Pin，最后一个引用释放时解除。远端 GC 仍由保留期约束。
 - **事务读取**。`SnapshotSet` 按表固定一次，禁止覆盖第一次选择的版本。各表独立选取快照，共用一个单调时钟域。Linux 默认使用 `CLOCK_BOOTTIME`，其他平台须通过 `Snapshot::with_clock` 注入休眠时仍前进的共享时钟。同一次启动的计时值不能持久化后跨重启复用。缓存最早截止时间，读新 Morsel 前可常数时间检查。详见第 4 节。
 - **提交**。`commit_many` 要求非空、每表一次、同一尝试 ID。用每张表的下一提交号校验版本，在同一决议中发布所有变更，按输入顺序返回快照。单表提交复用这一入口。已确认冲突不得部分生效。应答丢失时保留原尝试 ID，使用 `resolve` 获取 `Committed` 或 `Aborted`，`None` 表示尚未确定。相同尝试 ID 不能绑定另一组变更。跨表原子写不提供跨表快照隔离。
@@ -149,7 +149,7 @@ flowchart LR
 1. **连续窗口采样 `Chooser`**：默认 `ChooserMode::Sampled` 在 `122,880` 行 Row Group 上抽取 **`8,192` 行连续窗口样本**（严禁纯随机逐行抽样以保留相邻局部性）定型最优编码树并整组重放；比较 `Plain` 时留 **`CODED_SLACK = 64` 字节**防尾段抖动；保留 `ChooserMode::Exhaustive` 离线对照（目标压缩比差距 `< 2%`）。
 2. **`tally` 观测门禁**：轻原子统计各编码 `offers`/`kept`/`encode_nanos`，导出至 `system` 指标；门禁要求任何消耗 **`> 5%`** 总编码耗时且采纳率 **`< 1%`** 的候选编码必须收紧预筛。
 3. **扫描边界至 `brew-vector` 11 种受控 `Form` 直映与两层延迟物化**：`Constant` → `Form::Constant`、`Rle`（平均游程 `>= 3`）→ `Form::Rle`、等差 `Strided` → `Form::Sequence`、`BitPacked` → `Form::BitPacked`、`Dict`/`SHARED_DICT` → `Form::Dictionary`、`Fsst`/`SHARED_TABLE` → `Form::Fsst`、`Plain` → `Form::StringView`、`Struct`/`List` → 同构嵌套，过深级联在扫描边界向量化规整为 `Form::Flat`/`StringView`。扫描时先凭 File/Part 统计叠加静态谓词与 Runtime Filter 裁剪，再仅读谓词列求 `Selection` 并叠加 Deletion Vector，零命中 Part 零读取其余投影列。
-4. **可选表列级全局字典（`global_dictionary_v1`）**：沿用 `main` Cask 语义，允许在 Data Compaction 期间按列跨文件共享追加式 `u32` 全局字典（单组 `>= 4,096` 行时去重率 `> 90%` 自动降级，表内构建预算上限 `512 MiB` 且受 Runtime 约束）。字典值块作为不可变 Blob 存放在 `data/<table_id>/blobs/<uuidv7>`，其代际与版本范围记录在 Cellar 表状态中并声明 Head `features` 包含 `global_dictionary_v1` 与 `vortex_brew_ext_v1`；旧字典对象按第 6 节三段式 GC 保留 `T = 1 h`。
+4. **可选表列级全局字典（`global_dictionary_v1`）**：沿用 `main` Cask 语义，允许在 Data Compaction 期间按列跨文件共享追加式 `u32` 全局字典（单组 `>= 4,096` 行时去重率 `> 90%` 自动降级，表内构建预算上限 `512 MiB` 且受 Runtime 约束）。字典值块作为不可变 Blob 存放在 `data/<table_id>/blobs/<uuidv7>`，其代际与版本范围记录在 Cellar 表状态中并声明 Head `features` 包含 `global_dictionary_v1` 与 `vortex_brew_ext_v1`；旧字典对象按第 6 节三段式 GC 保留 `T = 1 h`。 存储层为每个表列的字典代际分配并持久化独立的 `DictId`。只追加时保留 ID，重建、重编码或独立可写分叉时换新 ID。
 
 ## 3. 表状态机、确定性 `apply` 与清单快照
 

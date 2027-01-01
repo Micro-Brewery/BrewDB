@@ -685,7 +685,6 @@ fn resume_rejected_after_pool_shutdown_drains_execution() {
 mod io {
     use std::sync::Barrier;
 
-    use brew_common::DatabaseId;
     use brew_filesystem::{FileHandle, FileId, FileIdentity, LocalFileSystem};
     use brew_runtime::{
         BlockId, BufferManager, BufferManagerConfig, IoBackend, IoCompletion, IoManager,
@@ -766,7 +765,7 @@ mod io {
             Arc::new(IoManager::with_backend(IoManagerConfig::default(), &mm, backend).unwrap());
 
         let query = QueryId::new_v7();
-        let identity = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+        let identity = FileIdentity::new(FileId::new_v7(), 1);
         let path = std::env::temp_dir().join(format!("brew-pipeline-{query}"));
         let file = LocalFileSystem::local(false, 4096)
             .unwrap()
@@ -777,7 +776,7 @@ mod io {
             .unwrap();
         let spill = Arc::new(Spill(file));
         let handle = Arc::downgrade(&spill.0);
-        let block = BlockId::from_file_identity(identity, 0);
+        let block = BlockId::new(identity, 0);
         let (send, writes) = mpsc::channel();
         let (wake, waits) = mpsc::channel();
         let manager = io.clone();
@@ -1052,7 +1051,7 @@ mod io {
         while let Some(permit) = io.try_acquire_permit(IoPriority::Normal) {
             permits.push(permit);
         }
-        let identity = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+        let identity = FileIdentity::new(FileId::new_v7(), 1);
         let path = std::env::temp_dir().join(format!("brew-admission-{}", QueryId::new_v7()));
         let spill = Spill(
             LocalFileSystem::local(false, 4096)

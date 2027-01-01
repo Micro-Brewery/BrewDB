@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use brew_common::{ByteSize, DatabaseId, ErrorKind, QueryId, Ratio};
+use brew_common::{ByteSize, ErrorKind, QueryId, Ratio};
 use brew_filesystem::{FileId, FileIdentity, LocalFileSystem};
 use brew_runtime::{
     AllocationPriority, BlockId, BufferManager, BufferManagerConfig, IoManager, IoManagerConfig,
@@ -79,7 +79,7 @@ fn cached_block_pin_contract_is_send_sync_static_and_address_stable() {
     .unwrap();
 
     let qid = QueryId::new_v7();
-    let bid = BlockId::new(DatabaseId::new_v7(), FileId::new_v7(), 7, 42);
+    let bid = BlockId::new(FileIdentity::new(FileId::new_v7(), 7), 42);
     assert_eq!(bid.version_tag(), 7);
 
     let payload = vec![0xABu8; 4096];
@@ -138,7 +138,6 @@ fn s3fifo_resists_5x_cold_scan_pollution_compared_to_lru() {
 
     let mut lru = ReferenceLru::new(cache_blocks);
 
-    let db_id = DatabaseId::new_v7();
     let hot_file = FileId::new_v7();
     let cold_file = FileId::new_v7();
     let qid = QueryId::new_v7();
@@ -146,13 +145,13 @@ fn s3fifo_resists_5x_cold_scan_pollution_compared_to_lru() {
     // Hot working set = 60% of cache capacity (384 blocks).
     let hot_count = (cache_blocks * 60) / 100;
     let hot_ids: Vec<BlockId> = (0..hot_count as u32)
-        .map(|i| BlockId::new(db_id, hot_file, 1, i))
+        .map(|i| BlockId::new(FileIdentity::new(hot_file, 1), i))
         .collect();
 
     // Cold one-hit sequential scan = 5x cache capacity (3200 unique blocks).
     let cold_count = cache_blocks * 5;
     let cold_ids: Vec<BlockId> = (0..cold_count as u32)
-        .map(|i| BlockId::new(db_id, cold_file, 1, i))
+        .map(|i| BlockId::new(FileIdentity::new(cold_file, 1), i))
         .collect();
 
     // Phase 1: Warm hot working set (3 touches each so hot blocks promote into Main with freq > 0).
@@ -278,10 +277,9 @@ fn per_query_deduplicated_pin_cap_and_pinned_eviction_protection() {
     )
     .unwrap();
 
-    let db_id = DatabaseId::new_v7();
     let file_id = FileId::new_v7();
-    let b1 = BlockId::new(db_id, file_id, 1, 0);
-    let b2 = BlockId::new(db_id, file_id, 1, 1);
+    let b1 = BlockId::new(FileIdentity::new(file_id, 1), 0);
+    let b2 = BlockId::new(FileIdentity::new(file_id, 1), 1);
 
     let q_a = QueryId::new_v7();
     let q_b = QueryId::new_v7();
@@ -377,14 +375,13 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
     )
     .unwrap();
 
-    let db_id = DatabaseId::new_v7();
     let file_id = FileId::new_v7();
     let q_cache = QueryId::new_v7();
 
     // Pin 1 MiB (16 blocks of 64 KiB) permanently during test.
     let mut held_pins = Vec::new();
     for i in 0..16u32 {
-        let bid = BlockId::new(db_id, file_id, 1, i);
+        let bid = BlockId::new(FileIdentity::new(file_id, 1), i);
         held_pins.push(
             bm.insert_and_pin(q_cache, bid, vec![0x55u8; 64 * KIB])
                 .unwrap(),
@@ -393,7 +390,7 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
 
     // Load 5 MiB (80 blocks of 64 KiB) and unpin them so they are reclaimable.
     for i in 16..96u32 {
-        let bid = BlockId::new(db_id, file_id, 1, i);
+        let bid = BlockId::new(FileIdentity::new(file_id, 1), i);
         let pin = bm
             .insert_and_pin(q_cache, bid, vec![0x77u8; 64 * KIB])
             .unwrap();
@@ -469,7 +466,7 @@ fn single_flight_coalesces_concurrent_misses_into_one_backend_load() {
     )
     .unwrap();
 
-    let bid = BlockId::new(DatabaseId::new_v7(), FileId::new_v7(), 1, 99);
+    let bid = BlockId::new(FileIdentity::new(FileId::new_v7(), 1), 99);
     let workers = 16usize;
     let barrier = Arc::new(Barrier::new(workers));
     let load_calls = Arc::new(AtomicUsize::new(0));
@@ -540,7 +537,7 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
     )
     .unwrap();
 
-    let identity = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+    let identity = FileIdentity::new(FileId::new_v7(), 1);
     let data: Vec<u8> = (0..12_345usize).map(|i| (i % 251) as u8).collect();
 
     // Write file via BypassCache PrivateDurableWrite handle.
@@ -556,7 +553,7 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
         .unwrap();
 
     let qid = QueryId::new_v7();
-    let bid = BlockId::from_file_identity(identity, 0);
+    let bid = BlockId::new(identity, 0);
 
     // Passing a BypassCache handle to BufferManager::pin_or_load_io must be rejected.
     let err = bm
@@ -597,4 +594,73 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
     drop(pin2);
     drop(read_handle);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cache_shares_immutable_files_and_isolates_copies_and_replacements() {
+    let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
+    let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
+    let bm = BufferManager::new(BufferManagerConfig::default(), &mm).unwrap();
+    let dir = std::env::temp_dir().join(format!("brew-cache-{}", FileId::new_v7()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("data");
+    let nil = FileIdentity::new(FileId::nil(), 1);
+    let opts = brew_runtime::OpenPurpose::PrivateDurableWrite.options(nil);
+    assert_eq!(
+        fs.open(path.to_str().unwrap(), opts).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        bm.pin_or_load(QueryId::new_v7(), BlockId::new(nil, 0), || panic!(
+            "invalid key reached loader"
+        ))
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+    std::fs::write(&path, b"original").unwrap();
+    let open = |path: &std::path::Path, identity| {
+        fs.open(
+            path.to_str().unwrap(),
+            brew_runtime::OpenPurpose::ReadOnlyBlock.options(identity),
+        )
+        .unwrap()
+    };
+    let load = |file, handle: &Arc<brew_filesystem::FileHandle>| {
+        bm.pin_or_load_io(QueryId::new_v7(), BlockId::new(file, 0), &io, handle, 0, 8)
+    };
+    let id = FileIdentity::new(FileId::new_v7(), 1);
+    let first = load(id, &open(&path, id)).unwrap();
+    let shared = load(id, &open(&path, id)).unwrap();
+    assert_eq!(first.as_bytes().as_ptr(), shared.as_bytes().as_ptr());
+
+    // Independent copies can restart version numbering with a fresh physical ID.
+    for (name, bytes) in [("clone", b"modified"), ("restore", b"restored")] {
+        let copy = dir.join(name);
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::write(&copy, bytes).unwrap();
+        let fresh = FileIdentity::new(FileId::new_v7(), 1);
+        let handle = open(&copy, fresh);
+        assert_eq!(load(fresh, &handle).unwrap().as_bytes(), bytes);
+        assert_eq!(
+            load(id, &handle).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    let staged = dir.join("staged");
+    std::fs::write(&staged, b"replaced").unwrap();
+    std::fs::rename(&staged, &path).unwrap();
+    let next = FileIdentity::new(id.file_id, 2);
+    let handle = open(&path, next);
+    assert_eq!(
+        load(id, &handle).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(load(next, &handle).unwrap().as_bytes(), b"replaced");
+    assert_eq!(first.as_bytes(), b"original");
+    drop(handle);
+    std::fs::remove_dir_all(dir).unwrap();
 }

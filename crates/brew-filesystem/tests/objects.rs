@@ -78,11 +78,7 @@ fn local_objects() {
             s.open(
                 "outside",
                 brew_filesystem::FileOpenOptions::immutable_read(
-                    brew_filesystem::FileIdentity::new(
-                        brew_common::DatabaseId::new_v7(),
-                        FileId::new_v7(),
-                        1
-                    )
+                    brew_filesystem::FileIdentity::new(FileId::new_v7(), 1)
                 )
             )
             .is_err()

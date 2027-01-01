@@ -1,6 +1,6 @@
 //! Storage-independent directory and publication contract for Cellar tables.
-use crate::{Commit, FileSeqRange, Snapshot, TableMetadata};
-use brew_common::{AttemptId, BrewError, BrewResult, CommitNumber, ErrorKind, TableId};
+use crate::{Commit, CommitNumber, FileSeqRange, Snapshot, TableId, TableMetadata};
+use brew_common::{AttemptId, BrewError, BrewResult, ErrorKind};
 use brew_txn::Decision;
 use std::pin::Pin;
 

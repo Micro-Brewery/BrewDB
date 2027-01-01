@@ -1,7 +1,7 @@
 //! Retained table versions. Local pins protect in-process resources. The
 //! retention deadline bounds access to files subject to remote collection.
-use crate::{ManifestRoot, TableMetadata, TableState};
-use brew_common::{BrewError, BrewResult, CommitNumber, SequenceNumber, TableId};
+use crate::{CommitNumber, ManifestRoot, SequenceNumber, TableId, TableMetadata, TableState};
+use brew_common::{BrewError, BrewResult};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
@@ -179,10 +179,8 @@ impl Snapshot {
 
     fn check_at(&self, now: Duration) -> BrewResult<()> {
         if now >= self.deadline {
-            return Err(BrewError::query_expired(
-                self.table_id(),
-                "snapshot retention elapsed",
-            ));
+            return Err(BrewError::query_expired("snapshot retention elapsed")
+                .with_context(format!("table_id={}", self.table_id())));
         }
         Ok(())
     }
@@ -360,9 +358,11 @@ mod tests {
         time.store(5, Ordering::Relaxed);
         set.check_expired().unwrap();
         time.store(6, Ordering::Relaxed);
+        let err = set.check_expired().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::QueryExpired);
         assert_eq!(
-            set.check_expired().unwrap_err().kind(),
-            ErrorKind::QueryExpired
+            err.metadata().context,
+            [format!("table_id={}", b.metadata().table_id())]
         );
         assert_eq!(load_b(clock).unwrap_err().kind(), ErrorKind::QueryExpired);
         snap.check_expired().unwrap();
