@@ -16,7 +16,7 @@
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-runtime` |
 | `brew-ledger` | Layer 1 | `brew-common` | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、原子提交和恢复。嵌入式后端为 SlateDB。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
-| `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
+| `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`TransactionManager`、`Transaction`）、跨库 `MetaTransaction`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-ledger`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
 | `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
 
@@ -434,13 +434,16 @@ sequenceDiagram
 
 ### 7.2 `brew-txn` 通用协议与双层会话状态机
 
-`brew-txn` 保持跨挂载库事务协调与双层状态机职责不变，对接底层 Cellar 单表/跨表 2PC 能力：
+`TransactionContext` 是会话持有的独立对象。每笔事务由一个 `MetaTransaction` 管理，分配 `TxnId` 和稳定的 `AttemptId`。M1.4 实现 `brew-txn` 的协调逻辑和库级契约，M3.4 将其接入 Session。后台任务可以直接使用库级协议。
 
-- **通用 Trait**：`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`（供 `brew-catalog` 挂接 SQL DDL）。
-- **跨库边界（`TransactionCoordinator`）**：按需登记参与库（`BEGIN` 不预开全部库）；首版强制**多库只读 / 单持久写库**边界（会话临时表不计入持久写库槽位；引入第二个持久写库前立即拒绝并触发整笔回滚）。
-- **双层状态机**：
-  - **会话层 `TransactionContext`**：`Idle` ↔ `InTransaction` → `Failed`（Engine 接受普通 SQL 后发生解析/绑定/执行错误或取消转入 `Failed`，拒绝普通 SQL 直至 `ROLLBACK` 或 `COMMIT` 确认回滚后回 `Idle`，后者明确报告未提交；协议分帧与认证前置拒绝不改变 `InTransaction`）。
-  - **底层 `TxnState`**：`Active` → `Committing` → `Committed` / `OutcomeUnknown`，或 `Active`/`Committing` → `Aborting` → `Aborted`（一旦触发中止立即释放快照、活跃写预留与私有缓冲，不等待空闲客户端从 `Failed` 退出）。
+- **库级协议**。首次访问时向对应的 `TransactionManager` 请求库内事务，后续按 `DatabaseId` 复用。库内 `Transaction` 的异步提交和回滚消费所有权。事务管理器按原 `AttemptId` 查询决议，可在重启后重新创建。Ledger 仅作为集成测试后端。是否需要通用 DDL 参与者接口留到 M2.2 评估。
+- **写入边界**。可读多个库，不保证跨库一致快照。引擎在产生变更前声明访问模式。第二个持久写库触发整笔回滚。会话临时库不占持久写槽位。库内多表原子性由库内实现保证。
+- **会话状态**。`SessionState` 包含 `Idle`、`InTransaction` 和 `Failed`。自动提交语句单独结束。显式事务中，Engine 接受普通 SQL 后发现解析、绑定、执行错误或取消，应立即中止并清理资源，保留失败状态。仅允许回滚或提交确认，后者必须报告未提交。协议分帧和认证拒绝发生在语句开始前，不改变会话状态。
+- **事务状态**。`TxnState` 从 `Active` 进入 `Committing`，成功进入 `Committed`。回滚经 `Aborting` 进入 `Aborted`。确定的写冲突或约束拒绝从 `Committing` 直接进入 `Aborted`。仅凭写者失去资格无法确认提交遭拒。无法确认的提交进入 `OutcomeUnknown`。丢失应答时保留写库和尝试标识，按原 ID 查询决议。查无决议或查询失败都不能解释为回滚。
+
+**提交与清理**。先提交唯一的持久写库，确认成功后才提交会话临时库。每笔事务至多写一个临时库。只读事务通过回滚释放视图。持久提交确认后，临时提交或清理错误单独报告，不能改写持久决议。跨库没有原子提交保证。
+
+**取消与恢复**。放弃等待不会撤销已经开始的提交。会话保留进行中的操作，调用方须继续等待以完成清理。已提交给存储的操作由后端保证执行或提供决议查询。调用方在开启下一笔事务前保存写库、事务和尝试 ID。进程重启测试通过外部测试文件传递尝试 ID，在新进程重新打开本地 SlateLedger，分别验证成功、冲突和无决议三种结果。M1.4 不提供独立的会话恢复日志。
 
 ## 8. 并发写者与旁路维护协调
 
@@ -475,7 +478,7 @@ sequenceDiagram
 1. **`CatalogSet` 分组与稳定 `UUIDv7`**：同 Schema 内按“表与视图 / 标量·聚合·专用窗口函数 / 表函数 / 索引 / 序列 / 类型”六组隔离冲突；删除后同名重建必铸新 `UUIDv7`（表同步铸造新目录 `tables/<slug>-<uuidv7>/`），绝不凭名称继承旧依赖。
 2. **三级名称与 `search_path` 解析**：一段名依次查会话 `temp` → `search_path` → 当前库默认 Schema → `system` 视图（未限定 `CREATE TABLE` 永落 `search_path[0]`）；二段名 `x.orders` 严格执行库名/Schema 名歧义检测（同时匹配二者即立即报 `ErrorKind::Binding` 要求三段名）；三段名精确直达目标。
 3. **对象依赖与预备语句失效（`ResolutionFingerprint`）**：反向依赖随目录 Action 持久化在 `catalog/` Head Log 中，破坏性 DDL 须在同一事务中原子校验或级联处理；预备语句每次执行前校验已绑定 `(TableId, schema_version)` 及所有一/二段名解析指纹，遇路径变更或同名临时表遮蔽立即重绑定。
-4. **DDL 原子发布**：SQL DDL 通过 `CatalogCommitParticipant` 与 `brew-cellar` 协同——新建表先初始化新表目录及 Head Log，再在 `catalog/` Name Registry 中条件注册（守卫该名称未绑定）；单表 `ALTER TABLE`（Metadata-only Schema Evolution 等）在目标表 Head Log 与目录状态间保持一致；跨表 DDL 走 2PC。
+4. **DDL 原子发布**：SQL DDL 通过库内事务与 `brew-cellar` 协同——新建表先初始化新表目录及 Head Log，再在 `catalog/` Name Registry 中条件注册（守卫该名称未绑定）；单表 `ALTER TABLE`（Metadata-only Schema Evolution 等）在目标表 Head Log 与目录状态间保持一致；跨表 DDL 走 2PC。
 
 ## 10. 协议不变量（I1–I16）与模型检验 / 故障注入验收
 

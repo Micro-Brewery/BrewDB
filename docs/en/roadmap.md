@@ -183,10 +183,10 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-ledger` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | Versioned keys, snapshots, conditional transactions and decision lookup. Embedded storage uses SlateDB. |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | Persistent Ledger and private filesystem adapter. |
-| 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
+| 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `TransactionManager`, `Transaction`, `MetaTransaction`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
 | 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
+| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, database-local DDL coordination, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | Contract-First PR | `M3.2` | SQL `Parser` entry point, immutable statement/expression `AST` definitions, and lexical/syntax `Span` error contract |
@@ -298,7 +298,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M1.4` · Transaction coordination and recovery
 
 - **Prerequisites:** `M1.3`. Define participant and session state boundaries in `brew-txn`. Verify the lifecycle with Ledger in integration tests while keeping the two libraries independent.
-  - Implement `brew-txn` traits (`DatabaseTransactionManager`/`DatabaseTransaction`/`CommitParticipant`), `TransactionCoordinator` (on-demand DB enlistment enforcing multi-DB read / single persistent write DB), and two-layer `TransactionContext` (`Idle`/`InTransaction`/`Failed`) + `TxnState`;
+  - Each session owns a separate `TransactionContext`. Each `MetaTransaction` lazily opens and reuses a `Transaction` per database via its `TransactionManager`. Track session and transaction lifecycles with `SessionState` and `TxnState`. Revisit the need for `CommitParticipant` against the actual DDL path in M2.2.
+  - Run `cargo test -p brew-txn`. Check `cargo tree -p brew-txn --edges normal` for production independence from Ledger. Session integration follows in M3.4.
 - **M1 acceptance:** Test multi-database reads, one persistent write database, rejection and rollback on a second persistent write database, and cleanup of failed sessions. Recover from decisions after restart. Never report an unknown outcome as a rollback. This stage requires no object Heads, leases or 2PC files.
 
 ### M2 · Managed Cellar and table storage (8 slices)
@@ -405,7 +406,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** `M2.3`, `M3.1`.
 - **Core Deliverables** (see [vector-engine.md](design/vector-engine.md) Section 6, [ledger-txn.md](design/ledger-txn.md) Section 9 & [query-engine.md](design/query-engine.md) Section 2):
   - `brew-parser`: full analytical SQL, DML, DDL, `COPY`, `REWRITE`, and `EXPLAIN` lexer/parser and immutable AST;
-  - `brew-catalog`: 6 `CatalogSet` namespace groups, 3-level name & `search_path` resolution, 2-part `x.t` ambiguity rejection, `ResolutionFingerprint` prepared-statement invalidation, reverse dependencies, and `CatalogCommitParticipant`;
+  - `brew-catalog`: 6 `CatalogSet` namespace groups, 3-level name & `search_path` resolution, 2-part `x.t` ambiguity rejection, `ResolutionFingerprint` prepared-statement invalidation, reverse dependencies, and database-local DDL coordination;
   - `brew-functions`: built-in scalar, In-Place compact byte-state `AggregateFunction`, dedicated `WindowFunction`, and generator `TableFunction` kernels registered once via `register_builtins` into `system` Catalog (**zero separate `FunctionRegistry`**);
   - `brew-planner`: Binder (`RelationId` + `ColumnId` binding, deterministic cost-based overload selection, view & CTE expansion, correlated subquery capture) and strongly typed `LogicalPlan` IR.
 - **Mandatory Automated Acceptance Gate** ([vector-engine.md](design/vector-engine.md) Section 8 Item 7 & [ledger-txn.md](design/ledger-txn.md) Section 10.2 Item 8):

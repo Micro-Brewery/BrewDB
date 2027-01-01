@@ -467,7 +467,7 @@ impl DictIdentity {
 - **单表事务**：自动提交单表 DML 或显式 `BEGIN ... COMMIT` 仅修改单张表时，整笔变更折叠为目标表 Head Log 的**单条原子记录**，经 1 次 Head CAS 完成定序、Footprint 校验与发布，提供读己之写与可串行化（I12）；
 - **跨表多表事务（2PC）**：同一持久化挂载库内涉及多张表修改（含跨表 DML 与 DDL+DML 组合）时，走 `transactions/<id>/{intent,decision}` 五步 2PC 协议（`intent` → 各表 `Prepare` 预留 Footprint 与 Cutoff Cap → `create-if-absent` `decision` → 各表 `Resolve` 拷贝写入表日志 → 先删 `intent` 后删 `decision`），保证**写侧原子提交（全有或全无，不变量 I6）**；
 - **明确不提供跨表原子快照隔离**：跨多表查询时，各表独立按自身 Head 确认 `(table, commit)` 快照；并发读者在多表完成 `Resolve` 的短暂窗口内可能看到一表已更新而另一表仍为旧版本。查询引擎不提供、也不在任何 SQL 接口或文档中承诺跨表原子快照隔离；
-- **跨挂载库边界与会话状态机**：`TransactionCoordinator` 强制**多库只读 / 单持久写库**边界（会话临时表不占持久写库槽位）；显式事务中任何 Engine 接受后的解析、绑定、优化、执行错误或取消立即使会话进入 `Failed` 并启动后台回滚释放快照与写预留，直至客户端发 `ROLLBACK` 或 `COMMIT`（后者明确回报未提交）后回到 `Idle`；若存储协议故障导致提交结果未决，返回 **`ErrorKind::CommitOutcomeUnknown`**，严禁伪报已回滚或盲目重跑。
+- **跨挂载库边界与会话状态机**：`MetaTransaction` 强制**多库只读 / 单持久写库**边界（会话临时表不占持久写库槽位）；显式事务中任何 Engine 接受后的解析、绑定、优化、执行错误或取消立即使会话进入 `Failed` 并启动后台回滚释放快照与写预留，直至客户端发 `ROLLBACK` 或 `COMMIT`（后者明确回报未提交）后回到 `Idle`；若存储协议故障导致提交结果未决，返回 **`ErrorKind::CommitOutcomeUnknown`**，严禁伪报已回滚或盲目重跑。
 
 ## 7. 外部格式与数据导入导出（`brew-formats`）
 

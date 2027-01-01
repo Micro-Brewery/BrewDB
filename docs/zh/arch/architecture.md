@@ -28,10 +28,10 @@ Engine (one per service process)
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
-    +--> Transaction Coordinator ----> | Cellar (selected catalog, snapshots,
+    +--> MetaTransaction ------------> | Cellar (selected catalog, snapshots,
     |      (protocol & cross-db)       |         Mem-tier, transactions, GC)
     |                                  |   ^   ^
-    +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
+    +--> Query Engine ---------------> | Catalog (SQL objects & DDL)
          |         |                   |   |   |
          |         | <== read/write => | Cellar TableStorage (.vortex / DV / PK LSM-SST)
          |                             | brew-filesystem (local, memory, S3)
@@ -48,7 +48,7 @@ DatabaseManager 从 BrewDB Ledger 恢复数据库注册信息，按需打开数�
 | --- | --- |
 | BrewDB Ledger (`brew-ledger`) | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、原子提交和恢复。嵌入式后端为 SlateDB。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
-| Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
+| 事务协调（`brew-txn`） | 定义通用库级事务协议（`Transaction`、`TransactionManager`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
@@ -183,8 +183,8 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
 | 对象 | 生命周期与职责 |
 | --- | --- |
 | Transaction Context | 随 Session 存在（`brew-txn`），记录自动提交或显式事务模式及当前会话事务状态（`Idle`/`InTransaction`/`Failed`）。 |
-| Transaction Coordinator | 每笔事务一个（`brew-txn`），通过通用库级事务协议按需登记参与库，强制单持久写库边界，协调提交、回滚和资源释放。 |
-| Database Transaction | 每笔事务首次访问某库时创建并复用。原生库由 Cellar 提供事务实现（管理每表 `(table, commit)` 读视图、Mem-tier/私有表变更、跨表 2PC 协调与注册的 `CommitParticipant`，如 SQL Catalog）。 |
+| MetaTransaction | 每笔事务一个（`brew-txn`），通过通用库级事务协议按需登记参与库，强制单持久写库边界，协调提交、回滚和资源释放。 |
+| Database Transaction | 每笔事务首次访问某库时创建并复用。原生库由 Cellar 提供事务实现（管理每表 `(table, commit)` 读视图、Mem-tier/私有表变更、跨表 2PC 协调与 SQL 目录变更）。 |
 
 自动提交时每条语句独立取得视图，执行成功后进入提交阶段，执行失败则整笔回滚。客户端结构化批量 API 的**单次请求固定为一笔独立事务**，该请求内全部批次原子提交或回滚，不跨请求复用显式事务；普通 SQL 会话则可通过 `BEGIN` 开启跨多条请求的显式事务。
 
@@ -197,7 +197,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
 每张表在 Head Log 上维护两个严格解耦的编号：**`commit`（Head 级稠密单调）** 唯一命名日志状态、批对象、Checkpoint、`floor`、不确定写裁决与缓存释放 pin；**`seq`（表级稀疏 `i64`）** 负责行可见性、Deletion Vector 与维护 Cutoff（表内新记录 `seq` 严格高于历史已提交 `seq`，维护任务绝不抽取新 `seq`）。
 
 - **表级读视图**：访问某张表时，写节点默认服务本地最新状态（可按提交发布以屏蔽未提交缓冲），副本通过条件 GET（`If-None-Match`）确认该表 Head（未变 304 零 body），保证看到查询开始前至少 `S`（默认 `1 s`，`S = 0` 为严格线性读）已确认的所有提交，且受 Head 确认超时 `G = 10 s` 与保留窗口 `T = 1 h`（扣除 `max(S, G)`）约束（全部从发出 GET 时刻起算）。跨多表读取时，各表独立固定自身已确认的 `(table, commit)` 快照，**不保证跨表全局同一原子快照**。
-- **表定义、状态与物理布局独立演进**：SQL Catalog 管理不可变带版本 `TableDefinition` 与稳定 `UUIDv7` 标识，依赖随 `catalog/` Name Registry Head Log 持久化，经 `CommitParticipant` 协同 DDL；删除后同名重建分配全新 `UUIDv7` 与新表目录，旧依赖绝不凭名转移。
+- **表定义、状态与物理布局独立演进**：SQL Catalog 管理不可变带版本 `TableDefinition` 与稳定 `UUIDv7` 标识，依赖随 `catalog/` Name Registry Head Log 持久化，通过库内事务协同 DDL；删除后同名重建分配全新 `UUIDv7` 与新表目录，旧依赖绝不凭名转移。
 - **点查与扫描一致**：同一 `(table, commit)` 读视图下，主键 LSM-SST `batch_lookup`/`batch_fetch` 与批量扫描必须返回完全一致的可见版本，不受后台 Compaction 干扰。
 
 ### 并发写入与冲突处理
@@ -542,7 +542,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 | 场景 | 操作与预期结果 |
 | --- | --- |
 | Cellar 单表原子性与跨表 2PC（不承诺跨表 SI） | 不启动 SQL 引擎直接通过 Cellar 验证单表 Head CAS 原子提交与读依赖写可串行化（I12）；对两张表执行跨表 2PC（`intent` → `Prepare` → `decision` → `Resolve` → 先删 `intent` 后删 `decision`），在各阶段注入崩溃与接管，核对两表严格全有或全无生效（I6），并确认接口与文档明确不承诺跨表原子快照隔离。 |
-| SQL 联合 DDL 与 DML | 在同一 SQL 事务内组合执行 Catalog DDL 与 Cellar DML，经 `CommitParticipant` 协同提交、回滚或在提交前后注入崩溃，验证 `catalog/` 注册表与受影响表 Head Log 严格一致。 |
+| SQL 联合 DDL 与 DML | 在同一 SQL 事务内组合执行 Catalog DDL 与 Cellar DML，通过库内事务协同提交、回滚或在提交前后注入崩溃，验证 `catalog/` 注册表与受影响表 Head Log 严格一致。 |
 | 按库快照与读己之写 | 显式事务先读库 A。另一会话先后向 A 和 B 提交追加。原事务再次读 A 看不到新行，首次读 B 能看到新行。在 A 内更正已有行，点查与扫描均只返回更正后的版本，其他会话仍见旧值。提交后新快照看到更正。 |
 | 批量 API 与显式事务隔离 | 验证客户端结构化批量 API 单次请求作为一笔独立事务跨多批原子提交或回滚，且不加入或跨请求复用普通 SQL 的 `BEGIN` 显式事务；普通 SQL 显式事务可跨多条请求共享同一快照与提交。 |
 | 单一持久写库 | 从 A 读入 B 并修改 B 的另一 Schema，确认能原子提交。另起事务修改临时表并写入 B，再尝试在 A 执行 DDL。确认 DDL 未生效，B 和临时表的本次变更均回滚。 |

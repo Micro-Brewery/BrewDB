@@ -325,7 +325,11 @@ name = "brew-txn"
 version = "0.1.0"
 dependencies = [
  "brew-common",
+ "brew-filesystem",
+ "brew-ledger",
+ "brew-ledger-slate",
  "brew-runtime",
+ "tokio",
 ]
 
 [[package]]
