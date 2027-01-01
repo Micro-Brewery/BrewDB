@@ -68,7 +68,7 @@ At this stage `brew-ledger-slate` provides a [local integration test](../../../c
 
 - A single `SerializableSnapshot` transaction writes a sample record and decision. Default reads see them after commit, while `DurabilityLevel::Remote` hides both before the explicit flush. The writer calls `flush`, waits for `await_durable()`, verifies a shared commit sequence and exits without closing the database. Another process reopens it and checks both payloads and the original sequence. This exercises process exit. Power loss and mapping SlateDB sequences to Ledger revisions require separate validation.
 - After a missing point read, an empty prefix scan or a scan stopped at its first record, a concurrent insertion in the corresponding range must cause a conflict. A transaction reading an unrelated prefix can still commit. The adapter must address durable conflict decisions, retries with the same AttemptId and limiting public reads to durable data.
-- The native object_store local backend lacks conditional overwrite (If-Match). Before enabling SlateDB GC, evaluate the risk that a stale writer resumes and recreates deleted metadata with `boundary_files_enabled` off. All collectors must agree on a `min_age` longer than the maximum lifetime of a stale writer. Verify writer fencing, separate create and open operations, rejection of missing or damaged stores, and equivalent behavior on S3.
+- The native object_store local backend lacks conditional overwrite (If-Match). The native probe disables GC. Production uses BrewDB mounts with conditional writes as described in M1.2c-3b.
 
 **Storage adapter boundary.** BrewDB uses `brew_filesystem::FileSystem` for both local directories and object storage. The host resolves the mount in its storage scope and passes an `Arc<dyn FileSystem>` to the persistent Ledger backend. Only the private `SlateFileSystem` in `brew-ledger-slate` implements Arrow’s `ObjectStore` for SlateDB and forwards requests to that mount. The generic Ledger and filesystem APIs expose no Arrow types. The S3 backend currently uses the `object_store` SDK internally and can replace its SDK and HTTP client independently.
 
@@ -82,7 +82,7 @@ The [codec](../../../crates/brew-ledger-slate/src/codec.rs) separates internal m
 
 [Transactions](../../../crates/brew-ledger-slate/src/transaction.rs) use `SerializableSnapshot` and native MVCC. Pagination registers the entire prefix range. Concurrent publishers share a barrier through `await_durable` and use SlateDB’s periodic group flush. New views briefly take exclusive access to pin their sequence and may wait for outstanding flushes. Existing snapshots remain readable. Once polled, the background commit survives cancellation of the caller. Uncertain durability blocks new views until reopening and resolving the original AttemptId. Concurrent retries resolve the winning decision.
 
-The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays private to the backend. Blocking directory operations run on Tokio blocking threads. Multipart uploads buffer parts until publication, increasing memory use for large objects. GC stays disabled. M1.2c-3 must evaluate cleanup, resource admission and performance.
+The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays private to the backend. Blocking directory operations run on Tokio blocking threads. Multipart uploads buffer parts until publication, increasing memory use for large objects. Resource admission and performance remain under evaluation.
 
 #### M1.2c-3a · Writer exclusion and explicit takeover
 
@@ -92,6 +92,21 @@ The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays priv
 - Object backends publish `OWNER` by conditional create or CAS. It records a format version, reserved SlateDB writer epoch, free/active/initializing state and unique token to prevent repeated content-derived ETags. Incomplete initialization blocks opening and takeover. Clean close shuts down the database before conditionally releasing the original ETag and retaining the epoch. There is no timeout or heartbeat. Process exit, lost close acknowledgement and dropping a handle do not prove release.
 - Invoke `SlateLedger::takeover(fs, prefix)` explicitly for recovery. Reserve one more than the larger of the stored reservation and manifest epoch. SlateDB uses `AssignIfGreater` to fence the previous writer and WAL. A stalled opener cannot retry with a higher epoch. Stop all older writers before migrating legacy object stores without OWNER. Never run mixed versions. Corrupt OWNER or incomplete initialization needs manual recovery. Never delete control objects to unlock a store.
 - Remote view creation, transactional reads and commits check OWNER at admission, adding metadata requests. A changed or unreadable owner prevents admission. In-flight operations may overlap takeover. Resolve uncertain commits on the new writer by the original AttemptId. Process termination and stall tests do not establish power-loss safety.
+
+#### M1.2c-3b · Native GC and compaction
+
+`SlateLedger` starts SlateDB’s [background collector](../../../crates/brew-ledger-slate/src/gc.rs) on create, open and explicit takeover. The 0.19 directory defaults check every 600 seconds with a minimum file age of 300 seconds. Compaction checkpoints default to 15 minutes and can continue to protect input SSTs. Age only determines eligibility. References and resource-specific safety boundaries govern deletion. Production exposes no retention override and disables clone detachment.
+
+| Resource | Policy |
+|---|---|
+| Manifest and compaction metadata | Enable `boundary_files_enabled`. Advance each durable boundary by conditional write before deleting obsolete files. Failure to advance skips deletion for that resource. |
+| Ordinary WAL and SST files | SlateDB checks recovery ranges, live references and compaction progress. |
+| Zero-byte WAL fences | Set `wal_fence_options = None` to prevent a stalled writer from reusing a fenced position. |
+| `OWNER`, `IDENTITY` and transaction decisions | Ownership and identity objects live outside the database directory. Both committed and conflicting decisions remain live keys without expiry. Decisions and fences keep consuming space as attempts and handoffs accumulate. |
+
+Fault tests resume a writer after collection of its target manifest. The underlying conditional create can succeed again. SlateDB checks the durable boundary after writing and rejects that writer. A subsequent sweep removes the orphan. Successful completion of the administrative call does not establish success of every task. Verify boundaries, actual objects and reopened state.
+
+Backend tests accelerate collection on isolated prefixes and verify physical manifest deletion and second-pass boundary CAS on local directories and MinIO. A local child exits immediately after its first deletion. The parent reopens and resumes collection. Zero minimum age applies only to controlled tests. These checks do not cover power loss, real cloud services or Cellar table GC.
 
 ### 1.4 Standalone protocol scope
 

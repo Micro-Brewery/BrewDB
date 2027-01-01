@@ -1,6 +1,7 @@
 //! Embedded Ledger using SlateDB's native MVCC snapshots and serializable transactions.
 mod codec;
 mod fs;
+mod gc;
 mod transaction;
 mod writer;
 use writer::Writer;
@@ -20,6 +21,13 @@ use std::sync::{
 };
 use tokio::sync::RwLock;
 use transaction::Transaction;
+
+fn settings() -> Settings {
+    Settings {
+        garbage_collector_options: Some(gc::options()),
+        ..Default::default()
+    }
+}
 
 fn io(e: impl std::fmt::Display) -> BrewError {
     BrewError::io_error(e.to_string())
@@ -58,22 +66,23 @@ impl Inner {
 impl SlateLedger {
     /// Initialize an empty prefix. Interrupted initialization requires explicit recovery.
     pub async fn create(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, true, false).await
+        Self::connect(fs, prefix, true, false, settings()).await
     }
     /// Open an initialized prefix without silently replacing missing storage.
     pub async fn open(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, false, false).await
+        Self::connect(fs, prefix, false, false, settings()).await
     }
     /// Explicitly fence a remote owner. Stop legacy writers before first migration.
     /// A local prefix lock cannot be stolen, even by this operation.
     pub async fn takeover(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, false, true).await
+        Self::connect(fs, prefix, false, true, settings()).await
     }
     async fn connect(
         fs: Arc<dyn FileSystem>,
         prefix: &str,
         create: bool,
         takeover: bool,
+        settings: Settings,
     ) -> BrewResult<Self> {
         let store: Arc<dyn ObjectStore> =
             Arc::new(fs::SlateFileSystem::new(fs.clone(), prefix).map_err(io)?);
@@ -125,10 +134,7 @@ impl SlateLedger {
         let (mut writer, epoch) = Writer::claim(store.clone(), lock, create, takeover).await?;
         let db = Db::builder("db", store)
             .with_epoch_claim(epoch)
-            .with_settings(Settings {
-                garbage_collector_options: None,
-                ..Default::default()
-            })
+            .with_settings(settings)
             .build()
             .await
             .map_err(io)?;
@@ -269,80 +275,5 @@ impl Ledger for SlateLedger {
 impl std::fmt::Debug for SlateLedger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SlateLedger").finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use brew_filesystem::MemoryFileSystem;
-    use brew_ledger::{Namespace, WriteOp};
-    use slatedb::config::{FlushOptions, FlushType};
-    use std::time::Duration;
-
-    #[test]
-    fn compaction_preserves_native_revisions() -> Result<(), Box<dyn std::error::Error>> {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(60), check_compaction()).await??;
-                Ok(())
-            })
-    }
-
-    async fn check_compaction() -> BrewResult<()> {
-        let fs = Arc::new(MemoryFileSystem::new().await.map_err(io)?);
-        let db = SlateLedger::create(fs.clone(), "compact").await?;
-        let mut expected = Vec::new();
-        // A separate L0 SST per commit triggers the native size-tiered scheduler.
-        for index in 1..=4u8 {
-            let id = AttemptId::from_u128(index.into());
-            let key = Key {
-                namespace: Namespace::System,
-                key: vec![index],
-            };
-            let mut tx = db.begin(id).await?;
-            tx.apply(
-                key.clone(),
-                WriteOp::Put {
-                    expected: None,
-                    value: vec![index],
-                },
-            )?;
-            let Decision::Committed(rev) = tx.commit().await? else {
-                panic!("independent write conflicted")
-            };
-            expected.push((id, key, rev));
-            db.0.db
-                .flush_with_options(FlushOptions {
-                    flush_type: FlushType::MemTable,
-                })
-                .await
-                .map_err(io)?;
-        }
-        loop {
-            let manifest = db.0.db.manifest();
-            if !manifest.compacted().is_empty() && manifest.l0().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        db.close().await?;
-        let reopened = SlateLedger::open(fs, "compact").await?;
-        assert!(!reopened.0.db.manifest().compacted().is_empty());
-        assert_eq!(
-            reopened.revision().await?,
-            expected.last().map(|entry| entry.2)
-        );
-        for (id, key, rev) in expected {
-            assert_eq!(
-                reopened.get(&key).await?.and_then(|record| record.revision),
-                Some(rev)
-            );
-            assert_eq!(reopened.decision(id).await?, Some(Decision::Committed(rev)));
-        }
-        reopened.close().await
     }
 }

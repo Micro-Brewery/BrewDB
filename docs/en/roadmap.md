@@ -282,7 +282,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M1.2c-1** Raise the MSRV to Rust 1.91 and unify on `object_store` 0.14.2. Use SlateDB 0.19.0 with default features disabled only in `brew-ledger-slate` integration tests. Verify local transactions, durable acknowledgement and reopening.
 - **M1.2c-2** Implement `SlateLedger` and a private `SlateFileSystem` in `brew-ledger-slate` over BrewDB’s `FileSystem`. Review production dependencies separately.
 - **M1.2c-3a** Reject a second writer by default. Test local prefix exclusion, explicit object store takeover, stale views, stalled writes, lost replies and SIGKILL recovery.
-- **M1.2c-3b** Verify native GC boundaries, compaction, resumed writers and decision retention.
+- **M1.2c-3b** Enable native GC with durable metadata boundaries. Verify compaction, resumed writers, interrupted collection and decision retention.
 - **M1.2c-3c** Register metrics and measure latency, throughput, recovery and request amplification on local and object storage.
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
@@ -694,6 +694,7 @@ cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/
 cargo tree -p brew-filesystem --edges normal
 cargo test -p brew-filesystem --test store_contract_c1_c9
 # Set AWS_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and BREW_TEST_BUCKET for a disposable MinIO bucket. Use AWS_ALLOW_HTTP=true only for local HTTP.
+cargo test --locked -p brew-ledger-slate --features s3 --lib gc::tests::s3_manifest_gc
 cargo test --locked -p brew-ledger-slate --features s3 --test s3
 cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
