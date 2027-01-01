@@ -344,6 +344,7 @@ pub use local::{
 };
 mod local;
 mod memory;
+mod metrics;
 mod registry;
 pub use memory::MemoryFileSystem;
 pub use registry::FileSystemRegistry;
