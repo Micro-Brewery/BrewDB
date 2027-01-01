@@ -60,7 +60,7 @@ Validate all conditions atomically at commit. Any change since begin to a read o
 
 [`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs) creates independent volatile instances. Views share an ordered index. The first write to a shared index copies keys and record pointers. Old views release their index on drop. Deletion revisions only protect active transactions against insert-delete races. For idempotency the ledger retains intents including payloads and terminal decisions including conflicts for its lifetime. This memory grows with attempts. [Contract tests](../../../crates/brew-ledger/tests/contract.rs) exercise the public implementation.
 
-Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 uses SlateDB and covers format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
+Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 uses SlateDB and covers format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 verifies atomic publication and decision recovery.
 
 #### M1.2c-1 · SlateDB integration checks
 
@@ -131,6 +131,27 @@ V1 uses `database/format`, `database/name/<UTF-8 name>` and `database/id/<16-byt
 The registry preserves database names, identities and revisions across restarts. The planned `CatalogSet` groups SQL objects by namespace for name conflicts and transaction visibility. Database registration uses Ledger snapshots and conditional writes directly, without a second version chain.
 
 **M3.4 assembly**. In `brew-engine`, `DatabaseManager` opens and reuses an `AttachedDatabase` on demand. Detach releases only the runtime attachment. A private constructor dispatches by engine name. Cellar starts with managed `BrewCatalog` and will select `ObjectNativeCatalog` by property when standalone mode lands. Both use the same Cellar engine. Opening an unknown engine fails. Defer a separate factory and extension registry.
+
+#### M1.3 · Conditional transactions and decision recovery
+
+The [SlateLedger commit path](../../../crates/brew-ledger-slate/src/transaction.rs) writes the mutations, latest successful revision marker and success decision in one native transaction. On a failed condition or native conflict, discard the data transaction before conditionally recording rejection in a separate transaction. If a competing publisher records the attempt first, wait for publication and compare the original intent. Only a successful data commit advances the Ledger revision.
+
+| Observation | Caller action |
+| --- | --- |
+| `Some(Committed(r))` | Use the original revision r without publishing again. |
+| `Some(Conflict)` | The attempt is terminal. Use a fresh ID for a revised plan after rereading. |
+| `None` or lookup error | Retain the attempt and referenced files. Query again after recovery. If necessary, retry with identical ID, conditions, payloads and read dependencies. Never infer rollback. |
+
+Local Unix process tests pause a child at three boundaries before the parent kills it and reopens the directory. F1 precedes native commit and must leave both mutations and decision absent. F2 follows native commit before the durability wait. The test disables periodic flushing and checks that the durable sequence is still below the commit sequence. F3 follows durable confirmation before the reply and must recover all mutations and the original decision. In general a crash during the wait may occur after persistence. Recovery allows only a complete commit or no commit. Process termination does not simulate physical power loss. MinIO separately exercises decision recovery across explicit takeover.
+
+Local verification on Unix
+
+```sh
+cargo test --locked -p brew-ledger-slate --test ledger mixed_attempts_match_memory_and_local_slate
+cargo test --locked -p brew-ledger-slate --lib transaction::recovery::crash_boundaries
+```
+
+**TODO · Decision retention**. Keep complete attempt records until retry deadlines, caller recovery progress and rejection of expired attempts are defined. Keep WAL flushing and publication locking unchanged.
 
 ### 1.4 Standalone protocol scope
 

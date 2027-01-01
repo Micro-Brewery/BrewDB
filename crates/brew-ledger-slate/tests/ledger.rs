@@ -1,9 +1,9 @@
 //! Ledger contract checks through the production filesystem and SlateDB adapter.
-use brew_common::{AttemptId, DatabaseId};
+use brew_common::{AttemptId, DatabaseId, ErrorKind};
 use brew_filesystem::{LocalFileSystem, MemoryFileSystem};
 use brew_ledger::{
-    Decision, Key, Ledger, LedgerRead, LedgerTransaction, Namespace, Record, Revision, ScanOptions,
-    WriteOp,
+    Decision, Key, Ledger, LedgerRead, LedgerTransaction, MemoryLedger, Namespace, Record,
+    Revision, ScanOptions, WriteOp,
 };
 use brew_ledger_slate::SlateLedger;
 use std::{
@@ -408,6 +408,114 @@ fn concurrent_retries_share_the_same_durable_decision() -> Result {
         db.close().await?;
         Ok(())
     })
+}
+
+// Run the very same operations against both backends. Revisions may have gaps.
+async fn mixed_attempts(db: &dyn Ledger) -> Result {
+    let guard = key(b"guard");
+    let source = key(b"source");
+    let seed = [
+        (guard.clone(), put(None, 1)),
+        (source.clone(), put(None, 2)),
+    ];
+    let a = stage(db, 1, seed.clone()).await?;
+    let b = stage(db, 1, seed.into_iter().rev()).await?;
+    let left = tokio::spawn(a.commit());
+    let right = tokio::spawn(b.commit());
+    let first = committed(left.await??);
+    assert_eq!(right.await??, Decision::Committed(first));
+
+    let transfer = |byte| {
+        [
+            (guard.clone(), WriteOp::Check(None)),
+            (source.clone(), WriteOp::Delete(first)),
+            (managed(), put(None, byte)),
+        ]
+    };
+    let dependency = key(b"missing");
+    let opts = ScanOptions {
+        namespace: Namespace::System,
+        prefix: b"absent/".to_vec(),
+        after: None,
+        limit: 1,
+    };
+    let tx = stage(db, 2, transfer(3)).await?;
+    assert!(tx.get(&dependency).await?.is_none());
+    assert!(tx.scan(&opts).await?.entries.is_empty());
+    let rejected = tx.commit().await?;
+    assert_eq!(rejected, Decision::Conflict);
+    assert_eq!(db.get(&source).await?.unwrap().revision, Some(first));
+    assert_eq!(db.get(&managed()).await?, None);
+    assert_eq!(db.revision().await?, Some(first));
+
+    // Make every condition true. Only a fresh attempt may now publish.
+    let removed = committed(
+        stage(db, 3, [(guard.clone(), WriteOp::Delete(first))])
+            .await?
+            .commit()
+            .await?,
+    );
+    // Point and prefix dependencies are sets, including negative reads.
+    for (point, range) in [(true, false), (false, true), (true, true)] {
+        let retry = stage(db, 2, transfer(3)).await?;
+        if range {
+            retry.scan(&opts).await?;
+        }
+        if point {
+            retry.get(&dependency).await?;
+            retry.get(&dependency).await?;
+        }
+        let result = retry.commit().await;
+        if point && range {
+            assert_eq!(result?, rejected);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+    }
+    assert_eq!(db.decision(AttemptId::from_u128(2)).await?, Some(rejected));
+    assert_eq!(db.revision().await?, Some(removed));
+
+    // Same attempt ID and overlapping views, different payloads. A competing
+    // caller must not receive the winning decision for the wrong operation.
+    let a = stage(db, 4, transfer(3)).await?;
+    let b = stage(db, 4, transfer(4)).await?;
+    let left = tokio::spawn(a.commit());
+    let right = tokio::spawn(b.commit());
+    let (decision, byte, error) = match (left.await?, right.await?) {
+        (Ok(d), Err(e)) => (d, 3, e),
+        (Err(e), Ok(d)) => (d, 4, e),
+        pair => panic!("expected one decision and one intent mismatch: {pair:?}"),
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    let last = committed(decision);
+    assert!(last > removed);
+    assert_eq!(db.decision(AttemptId::from_u128(4)).await?, Some(decision));
+    assert_eq!(db.get(&source).await?, None);
+    assert_eq!(
+        db.get(&managed()).await?,
+        Some(Record {
+            revision: Some(last),
+            value: vec![byte]
+        })
+    );
+    assert_eq!(db.revision().await?, Some(last));
+    Ok(())
+}
+
+#[test]
+fn mixed_attempts_match_memory_and_local_slate() -> Result {
+    let dir = env::temp_dir().join(AttemptId::new_v7().to_string());
+    fs::create_dir(&dir)?;
+    let result = run(async {
+        mixed_attempts(&MemoryLedger::new()).await?;
+        let local = Arc::new(LocalFileSystem::at(&dir).await?);
+        let db = SlateLedger::create(local, "ledger").await?;
+        mixed_attempts(&db).await?;
+        db.close().await?;
+        Ok(())
+    });
+    fs::remove_dir_all(dir)?;
+    result
 }
 
 #[test]

@@ -266,6 +266,8 @@ impl Inner {
             }
         }
         let mut pending = Pending(Some(self));
+        #[cfg(all(test, unix))]
+        recovery::pause(recovery::BEFORE_COMMIT, 0);
         let result = match txn.commit().await {
             Ok(Some(handle)) => handle,
             Err(e) if e.kind() == ErrorKind::Transaction => {
@@ -276,10 +278,14 @@ impl Inner {
             Ok(None) => return Err(BrewError::internal("missing commit handle")),
         };
 
+        #[cfg(all(test, unix))]
+        recovery::before_flush(self, &result);
         self.metrics
             .durable(result.await_durable())
             .await
             .map_err(io)?;
+        #[cfg(all(test, unix))]
+        recovery::pause(recovery::DURABLE, result.seqnum());
         pending.0 = None;
         Ok(Some(result))
     }
@@ -357,3 +363,6 @@ impl LedgerTransaction for Transaction {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod recovery;

@@ -294,6 +294,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 - **Prerequisites:** `M1.2`. Validate all expected versions and publish the write set and decision atomically. Bind an attempt ID to one request and resolve unknown outcomes by the original ID.
 - **Acceptance:** At most one writer wins a version race. A failed precondition leaves no partial write. Inject faults before persistence and after persistence but before acknowledgement. Check recovered outcomes, exactly one effect on retry and rejection of mismatched payloads under one ID.
+- Verify in-memory and local Slate contracts, process recovery at three commit boundaries and explicit MinIO takeover. See [decision recovery](design/ledger-txn.md#m13--conditional-transactions-and-decision-recovery).
 
 #### `M1.4` · Transaction coordination and recovery
 
