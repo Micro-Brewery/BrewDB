@@ -1,7 +1,6 @@
 //! Storage-independent directory and publication contract for Cellar tables.
-use crate::{Commit, CommitNumber, FileSeqRange, Snapshot, TableId, TableMetadata};
+use crate::{Commit, CommitNumber, CommitStatus, FileSeqRange, Snapshot, TableId, TableMetadata};
 use brew_common::{AttemptId, BrewError, BrewResult, ErrorKind};
-use brew_txn::Decision;
 use std::pin::Pin;
 
 /// A nonempty path of literal name components. The root is represented by
@@ -143,8 +142,11 @@ pub trait CellarCatalog: Send + Sync {
         })
     }
 
-    /// None means unresolved. Only a definitive abort permits a fresh attempt.
-    fn resolve(&self, attempt: AttemptId) -> CatalogFuture<'_, Option<Decision>>;
+    /// Resolve the original attempt across the catalog, including multi-table writes.
+    /// A successful lookup without a final decision returns [`CommitStatus::Unknown`].
+    /// A failed lookup returns an error. Only [`CommitStatus::Aborted`] permits
+    /// retrying the same change under a new attempt ID.
+    fn resolve(&self, attempt: AttemptId) -> CatalogFuture<'_, CommitStatus>;
 
     /// Durably fence and advance the table-local bound independently of
     /// snapshots. Never issue an unconfirmed range or recycle abandoned IDs.

@@ -12,7 +12,7 @@ mod table_metadata;
 mod table_state;
 
 pub use catalog::{CatalogFuture, CellarCatalog, NamespaceIdent, TableIdent};
-pub use commit::{Action, Commit, CommitNumber, SequenceNumber};
+pub use commit::{Action, Commit, CommitNumber, CommitStatus, SequenceNumber};
 pub use data_file::{DataFile, FileSeq, FileSeqRange, GenerationId};
 pub use manifest::ManifestRoot;
 pub use snapshot::{CommitPinGuard, Snapshot, SnapshotSet};

@@ -3,6 +3,17 @@ use crate::{DataFile, FileSeq, TableId, TableMetadata};
 use brew_common::{AttemptId, BrewError};
 use std::{fmt, str::FromStr, sync::Arc};
 
+/// Catalog-wide outcome of one attempt, shared by all participating tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitStatus {
+    /// All changes were published.
+    Committed,
+    /// Publication was definitively rejected. A fresh attempt is safe.
+    Aborted,
+    /// No final decision is known. Retain the original attempt and its files.
+    Unknown,
+}
+
 /// Dense, strictly monotonic per-table commit number (`commit`).
 ///
 /// Increments by exactly `+1` on every published commit. Strictly isolated from

@@ -559,10 +559,10 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         }
     }
 
-    // 5. Guardrail #4: `brew-cellar` zero `brew-catalog`, Layer 3/4, or heavy format crates.
+    // 5. Guardrail #4: `brew-cellar` no Catalog, Ledger, Txn, Layer 3/4, or heavy format dependencies.
     if let Some(reach) = reachable_by_member.get("brew-cellar") {
         for dep in reach {
-            if dep == "brew-catalog" || dep == "brew-ledger" {
+            if matches!(dep.as_str(), "brew-catalog" | "brew-ledger" | "brew-txn") {
                 violations.push(Violation {
                     rule: "guardrail-4-cellar-isolation",
                     message: format!("`brew-cellar` must not depend on `{dep}`"),
@@ -1047,7 +1047,6 @@ mod tests {
                     "brew-runtime",
                     "brew-pipeline",
                     "brew-filesystem",
-                    "brew-txn",
                     "brew-vortex",
                 ],
             ),
@@ -1307,6 +1306,24 @@ mod tests {
             add_internal_dep(&mut meta, from, to);
             assert!(validate_metadata(&meta).iter().any(|v| v.rule == rule));
         }
+    }
+
+    #[test]
+    fn rejects_cellar_depending_directly_on_txn() {
+        let mut meta = make_valid_metadata();
+        add_internal_dep(&mut meta, "brew-cellar", "brew-txn");
+        assert!(validate_metadata(&meta).iter().any(|v| {
+            v.rule == "guardrail-4-cellar-isolation" && v.message.contains("`brew-txn`")
+        }));
+    }
+
+    #[test]
+    fn rejects_cellar_reaching_txn_through_pipeline() {
+        let mut meta = make_valid_metadata();
+        add_internal_dep(&mut meta, "brew-pipeline", "brew-txn");
+        assert!(validate_metadata(&meta).iter().any(|v| {
+            v.rule == "guardrail-4-cellar-isolation" && v.message.contains("`brew-txn`")
+        }));
     }
 
     #[test]

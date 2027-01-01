@@ -1,7 +1,6 @@
 //! In-process contract fixture. One mutex models the atomic publication point.
 use brew_cellar::*;
 use brew_common::{AttemptId, BrewError, BrewResult, ErrorKind, Field, LogicalType};
-use brew_txn::Decision;
 use std::collections::{BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -49,7 +48,8 @@ struct Store {
     names: HashMap<TableIdent, TableId>,
     versions: HashMap<TableId, Vec<Arc<TableState>>>,
     water: HashMap<TableId, u64>,
-    decisions: HashMap<AttemptId, (Change, Decision)>,
+    fail_lookup: bool,
+    decisions: HashMap<AttemptId, (Change, CommitStatus)>,
 }
 
 fn conflict() -> BrewError {
@@ -65,17 +65,17 @@ impl Store {
             if *original != change {
                 return Err(BrewError::invalid_input("attempt reused"));
             }
-            return if *result == Decision::Committed {
-                Ok(())
-            } else {
-                Err(conflict())
+            return match result {
+                CommitStatus::Committed => Ok(()),
+                CommitStatus::Aborted => Err(conflict()),
+                CommitStatus::Unknown => unreachable!("only final decisions are stored"),
             };
         }
         let outcome = self.apply(&change);
         let decision = if outcome.is_ok() {
-            Decision::Committed
+            CommitStatus::Committed
         } else {
-            Decision::Aborted
+            CommitStatus::Aborted
         };
         self.decisions.insert(attempt, (change, decision));
         outcome
@@ -307,8 +307,17 @@ impl CellarCatalog for Fixture {
                 .collect()
         })
     }
-    fn resolve(&self, a: AttemptId) -> CatalogFuture<'_, Option<Decision>> {
-        Box::pin(async move { Ok(self.0.lock().unwrap().decisions.get(&a).map(|(_, d)| *d)) })
+    fn resolve(&self, a: AttemptId) -> CatalogFuture<'_, CommitStatus> {
+        Box::pin(async move {
+            let db = self.0.lock().unwrap();
+            if db.fail_lookup {
+                return Err(BrewError::io_error("decision store unavailable"));
+            }
+            Ok(db
+                .decisions
+                .get(&a)
+                .map_or(CommitStatus::Unknown, |(_, d)| *d))
+        })
     }
     fn reserve_file_seq(&self, id: TableId, count: u64) -> CatalogFuture<'_, FileSeqRange> {
         Box::pin(async move {
@@ -471,7 +480,7 @@ fn uncertain_reply_resolves_to_original_version_and_ranges_never_rewind() {
     let t = table(db.clone(), "t");
     let a = AttemptId::new_v7();
     let first = edit(&t, 1, a);
-    assert_eq!(run(t.resolve(a)).unwrap(), None);
+    assert_eq!(run(db.resolve(a)).unwrap(), CommitStatus::Unknown);
     let initial = run(t.snapshot()).unwrap();
     let range = run(t.reserve_file_seq(7)).unwrap();
     assert_eq!(range.try_next().unwrap().0.get(), 1);
@@ -479,7 +488,10 @@ fn uncertain_reply_resolves_to_original_version_and_ranges_never_rewind() {
     let lost = run(t.commit(first.clone())).err().unwrap();
     assert_eq!(lost.kind(), ErrorKind::CommitOutcomeUnknown);
     assert_eq!(lost.metadata().attempt_id, Some(a));
-    assert_eq!(run(t.resolve(a)).unwrap(), Some(Decision::Committed));
+    db.0.lock().unwrap().fail_lookup = true;
+    assert_eq!(run(db.resolve(a)).unwrap_err().kind(), ErrorKind::IoError);
+    db.0.lock().unwrap().fail_lookup = false;
+    assert_eq!(run(db.resolve(a)).unwrap(), CommitStatus::Committed);
     run(t.commit(edit(&t, 2, AttemptId::new_v7()))).unwrap();
     assert_eq!(run(t.commit(first)).unwrap().commit().get(), 1);
     assert!(run(t.commit(edit(&t, 3, a))).is_err());
@@ -554,8 +566,8 @@ fn shared_attempt_publishes_all_tables_or_none() {
     }
     let failed = AttemptId::new_v7();
     assert!(run(db.commit_many(vec![edit(&left, 2, failed), edit(&right, 1, failed)])).is_err());
-    assert_eq!(run(db.resolve(failed)).unwrap(), Some(Decision::Aborted));
-    assert_eq!(run(db.resolve(a)).unwrap(), Some(Decision::Committed));
+    assert_eq!(run(db.resolve(failed)).unwrap(), CommitStatus::Aborted);
+    assert_eq!(run(db.resolve(a)).unwrap(), CommitStatus::Committed);
     assert_eq!(run(db.commit_many(pair)).unwrap().len(), 2);
     for t in [left, right] {
         assert_eq!(run(t.snapshot()).unwrap().commit().get(), 1);

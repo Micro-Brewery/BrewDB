@@ -17,7 +17,7 @@
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-runtime` |
 | `brew-ledger` | Layer 1 | `brew-common` | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、原子提交和恢复。嵌入式后端为 SlateDB。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`TransactionManager`、`Transaction`）、跨库 `MetaTransaction`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-ledger`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-ledger`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
 | `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
 
 ### 1.2 一个表契约，两种元数据权威来源
@@ -34,7 +34,7 @@
 
 `CellarCatalog` 由 `brew-cellar` 定义，覆盖命名空间和表的创建、枚举、加载、重命名与删除，按版本加载读视图、校验预期版本、提交变更和查询不确定写的结果。调用方提交逻辑变更，无需持有 ETag 或拼装 Head 路径。两种实现共享 Action 语义、确定性回放、冲突规则和快照可见性。跨表写必须全成或全败，不承诺跨表快照隔离。
 
-M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog 内对一组表提交提供单一决议。表的名称仅在打开时解析，后续访问使用稳定 ID。按提交号读取历史由 Catalog 的保留历史支持，不能把表提交号转换成 Ledger Revision。
+M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog 内对一组表提交提供单一决议。表的名称仅在打开时解析，后续访问使用稳定 ID。按提交号读取历史由 Catalog 的保留历史支持，不能把表提交号转换成 Ledger Revision。 托管模式下，`brew-catalog` 中的 `BrewCatalog` 负责对接库级事务协议。对同一提交尝试，`CommitStatus::Committed` 和 `Aborted` 分别对应 `Some(Decision::Committed)` 和 `Some(Decision::Aborted)`，`Unknown` 对应 `None`，查询错误独立传播。独立模式在 Cellar 内完成决议查询。
 
 ### 1.3 托管提交与恢复
 
@@ -403,7 +403,7 @@ sequenceDiagram
 
 - **冷开两轮依赖 RTT**。先读取 Head，再并发读取 floor 检查点与列出的批。回放批与窗口得到根和增量，查询按需读取叶与 Blob。
 - **热轮询（条件 GET）**：副本通过 `If-None-Match` 轮询 `head`；未变更返回 `304` 零 body，变更返回 `200` 及新 `window`（若落后超过 `window` 则并发拉取缺失批）。被查询表在后台每 **`S/2`** 自动刷新，使每张热表每 `S` 仅耗约 2 次 Head 读，与查询 QPS 无关。写者自身不轮询自己持有的表。
-- **严格以发出时刻计时**：副本视图滞后 `S`（`brew-txn::ViewLag`，默认 `1 s`，`Duration::ZERO` 规范化等价于 `Linearizable`；写语句读路径强制 `S = 0`）、Head 确认超时 `G = 10 s` 以及查询数据保留上限 `T = 1 h`（`brew-cellar::Snapshot` 强制校验 `T > max(S, G)` 且 `now >= deadline` 即过期），**全部自确认 `GET head` 发出时刻起算（绝不以收到应答时刻起算）**，防止阻塞应答把陈旧 Head 伪装成新鲜状态。
+- **严格以发出时刻计时**：副本视图滞后 `S`（`std::time::Duration`，默认 `1 s`，`Duration::ZERO` 规范化等价于 `Linearizable`；写语句读路径强制 `S = 0`）、Head 确认超时 `G = 10 s` 以及查询数据保留上限 `T = 1 h`（`brew-cellar::Snapshot` 强制校验 `T > max(S, G)` 且 `now >= deadline` 即过期），**全部自确认 `GET head` 发出时刻起算（绝不以收到应答时刻起算）**，防止阻塞应答把陈旧 Head 伪装成新鲜状态。
 - **主键 LSM-SST 切换与 Schema 演进**：
   - 副本跟进新版本时直接从 `TableState` 获取已提交的 L0/L1+ 主键 LSM-SST 列表（经 Head Log 的 `AddPkSst`/`ReplacePkSstRuns` 与 Checkpoint 原子切换），连同文件列表、Schema 与统计一起生效；SST 块按需经共享 `BufferManager` S3-FIFO 缓存与 Filter Block 探测，无需全量阻塞加载独立索引文件。
   - 副本自动接受 Schema 拓宽（新增列、安全类型扩宽、放宽可空性），对破坏兼容变更拒绝查询直至重载；已规划查询按列名与受检转换回答。

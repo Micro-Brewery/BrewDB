@@ -214,7 +214,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** None (initial kickoff).
 - **Core Deliverables** (see [workspace.md](design/workspace.md) Sections 2–6):
   - Initialize `crates/` (19 libraries) and `bins/` (`brewdb`, `brewtap`) layout with shared root `Cargo.toml` dependency declarations;
-  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: four shared IDs, core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`, `brew-txn::ViewLag`, `brew-cellar::{Snapshot, GenerationId, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-cellar::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
+  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: four shared IDs, core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`, `brew-cellar::{Snapshot, GenerationId, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-cellar::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
   - Implement automated enforcement for all 8 architectural dependency guardrails in `xtask` and `deny.toml` (via `cargo metadata --format-version 1` and `cargo-deny`).
 - **Mandatory Automated Acceptance Gate:**
   - `cargo check --workspace --all-targets` passes with zero warnings;
@@ -311,8 +311,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M2.1b-1 · File manifests and ranges**. Implement [ManifestRoot](design/cellar.md#manifest-root) with inline files, shared immutable leaves clustered by partition and entry invalidation bitmaps on the root. Test scattered removals, reclustering, retained snapshots and partition filtering. Derive paths from nonzero table-local `FileSeq` values and allocate concurrently from confirmed ranges. Simulate conflicts, lost acknowledgements, abandoned ranges on restart and exhaustion. Run `cargo test -p brew-cellar`.
 - **M2.1b-2 · State and replay**. Define `Action` and `Commit` in [commit.rs](../../crates/brew-cellar/src/commit.rs). Implement [immutable state and logical checkpoints](design/cellar.md#table-state) in [table_state.rs](../../crates/brew-cellar/src/table_state.rs). Advance the commit number by one. Maintenance preserves data sequence ranges. Keep writer feature checks separate from replay.
   - Run `cargo test --locked -p brew-cellar --test table_state`. Compare 100,000 changes with a reference model and full replay with checkpoint plus suffix. Cover retained versions, schema history, atomic failure, invalid numbering and per-group replacements. Check file identity and metadata here. Verify that manifest maintenance leaves PK SSTs unchanged when M2.5 implements them.
-- **M2.1c · Catalog and snapshots**. Define [CellarCatalog, Table, Snapshot and SnapshotSet](design/cellar.md#catalog-contract). Preserve hierarchical name segments, load latest or exact versions by stable table ID and reserve file ranges per table. Single and multi-table writes share conditional publication and attempt resolution. Keep backend paths and ETags private.
-  - Run `cargo test --locked -p brew-cellar --test catalog` and `cargo test --locked -p brew-cellar --lib snapshot`. Verify hierarchical listings, rename and recreation, historical versions, conflicts and lost responses, atomic groups, pin lifetime and expiry boundaries. Exercise the contract with a test adapter and repeat on durable backends in M2.3 and ON.5.
+- **M2.1c · Catalog and snapshots**. Define [CellarCatalog, Table, Snapshot and SnapshotSet](design/cellar.md#catalog-contract). Preserve hierarchical name segments, load latest or exact versions by stable table ID and reserve file ranges per table. Single and multi-table writes share conditional publication and attempt resolution. Keep backend paths and ETags private. `CellarCatalog::resolve` returns `CommitStatus`. Distinguish committed, aborted and unknown outcomes from lookup failure.
+  - Run `cargo test --locked -p brew-cellar --test catalog` and `cargo test --locked -p brew-cellar --lib snapshot`. Verify hierarchical listings, rename and recreation, historical versions, conflicts and lost responses, atomic groups, pin lifetime and expiry boundaries. Exercise the contract with a test adapter and repeat on durable backends in M2.3 and ON.5. Guardrail 4 rejects direct and transitive dependencies from Cellar to `brew-txn`.
 - **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Ledger and SQL Catalog.
 
 #### `M2.2` · Logical catalog models and BrewCatalog persistence
@@ -615,17 +615,17 @@ Start after M2.3. The five slices below preserve the previous standalone protoco
   - Exercise hundreds of updates covering leaf reuse, snapshot retention, orphan collection, range takeover and retries. Reject single-bit root or leaf corruption and missing references.
   - Send-time `S`/`G`/`T` bounds, missing-object errors, and unknown `format`/`features`/Action refusal pass 100%.
 
-#### `ON.4` · `catalog/` Name Registry, Cross-Table 2PC & `brew-txn` Coordinator
+#### `ON.4` · `catalog/` Name Registry, Cross-Table 2PC & Standalone Coordinator
 
-- **Crates** · `brew-cellar`, `brew-txn`
+- **Crates** · `brew-cellar`
 - **Prerequisites:** `ON.3`.
 - **Core Deliverables** (see [ledger-txn.md](design/ledger-txn.md) Sections 7 & 9):
-  - Reuse the transaction contract. Exercise standalone operation without linking `brew-catalog` or `brew-ledger`.
+  - Implement publication and resolution through `CellarCatalog`. Exercise standalone operation without linking `brew-catalog`, `brew-ledger` or `brew-txn`.
   - Implement `catalog/` isomorphic Name Registry Head Log in `brew-cellar` (relative DB/table registration, drop-recreate minting fresh `UUIDv7` and table folder) and 5-step cross-table 2PC (`transactions/<id>/intent` → per-table `Prepare` footprint reservation & Cutoff Cap → `create-if-absent` `decision` with `60 s` coordinator deadline → per-table `Resolve` copying decision into table log so readers never read `decision` → delete `intent` strictly before `decision`, returning `CommitOutcomeUnknown` if `intent` vanished);
   - **Explicitly codify consistency boundary:** write-side atomic commits (I6) with **no cross-table atomic snapshot isolation**.
 - **Mandatory Automated Acceptance Gate** ([ledger-txn.md](design/ledger-txn.md) Section 10.2 Item 6):
   - Crash/takeover injection across all 5 2PC steps (including `60 s` timeout to `Abort` and late `Commit` after `intent` deletion) confirms all-or-nothing atomicity (I6) and zero misreported commits;
-  - Second persistent write DB rejected with full rollback; `Failed` explicit transactions reclaim reservations promptly.
+  - Resolve the original multi-table attempt in standalone mode. Separately rerun the M1.4 `brew-txn` tests for rejection of a second persistent write database, rollback and prompt release of failed transaction reservations.
 
 #### `ON.5` · Three-Part Reader-Write-Nothing GC & Deterministic Model Checking (I1–I16)
 

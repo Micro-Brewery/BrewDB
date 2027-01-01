@@ -4,7 +4,6 @@ use crate::{
     CellarCatalog, Commit, CommitNumber, FileSeqRange, Snapshot, TableId, TableIdent, TableMetadata,
 };
 use brew_common::{AttemptId, BrewError, BrewResult};
-use brew_txn::Decision;
 use std::{fmt, sync::Arc};
 
 /// An opened table. The name is retained for diagnostics. All operations
@@ -90,11 +89,6 @@ impl Table {
         let (number, attempt) = (commit.number, commit.attempt_id);
         let snapshot = self.catalog.commit(commit).await?;
         committed_snapshot(snapshot, self.id, number, attempt)
-    }
-
-    /// The attempt is scoped to the catalog, including multi-table commits.
-    pub async fn resolve(&self, attempt: AttemptId) -> BrewResult<Option<Decision>> {
-        self.catalog.resolve(attempt).await
     }
 
     pub async fn reserve_file_seq(&self, count: u64) -> BrewResult<FileSeqRange> {
