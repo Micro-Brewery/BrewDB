@@ -1,8 +1,7 @@
 //! Embedded Ledger using SlateDB's native MVCC snapshots and serializable transactions.
 mod codec;
 mod fs;
-#[cfg(test)]
-mod gc_tests;
+mod gc;
 mod transaction;
 mod writer;
 use writer::Writer;
@@ -15,10 +14,7 @@ use brew_ledger::{
 };
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
-use slatedb::{
-    Db, DbTransaction, IsolationLevel,
-    config::{GarbageCollectorOptions, Settings},
-};
+use slatedb::{Db, DbTransaction, IsolationLevel, config::Settings};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -26,47 +22,11 @@ use std::sync::{
 use tokio::sync::RwLock;
 use transaction::Transaction;
 
-// BrewDB mounts support conditional overwrite. Never turn off the metadata
-// boundaries or let GC remove WAL fences that a stalled writer could reuse.
-fn gc_options() -> GarbageCollectorOptions {
-    GarbageCollectorOptions {
-        boundary_files_enabled: true,
-        wal_fence_options: None,
-        detach_options: None,
-        ..Default::default()
-    }
-}
-
 fn settings() -> Settings {
     Settings {
-        garbage_collector_options: Some(gc_options()),
+        garbage_collector_options: Some(gc::options()),
         ..Default::default()
     }
-}
-
-// Isolated test prefixes only. SlateDB logs task errors internally, so callers
-// must also check which objects disappeared and what remains readable.
-#[cfg(test)]
-async fn run_gc_once(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<()> {
-    let store = Arc::new(fs::SlateFileSystem::new(fs, prefix).map_err(io)?);
-    let mut opts = gc_options();
-    for dir in [
-        &mut opts.wal_options,
-        &mut opts.manifest_options,
-        &mut opts.compactions_options,
-        &mut opts.compacted_options,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        dir.min_age = std::time::Duration::ZERO;
-    }
-    opts.object_store_max_retries = Some(0);
-    slatedb::admin::Admin::builder("db", store)
-        .build()
-        .run_gc_once(opts)
-        .await
-        .map_err(io)
 }
 
 fn io(e: impl std::fmt::Display) -> BrewError {
@@ -315,180 +275,5 @@ impl Ledger for SlateLedger {
 impl std::fmt::Debug for SlateLedger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SlateLedger").finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use brew_filesystem::MemoryFileSystem;
-    use brew_ledger::{Namespace, WriteOp};
-    use slatedb::config::{FlushOptions, FlushType};
-    use std::time::Duration;
-
-    #[test]
-    fn compaction_preserves_native_revisions() -> Result<(), Box<dyn std::error::Error>> {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(60), check_compaction()).await??;
-                Ok(())
-            })
-    }
-
-    async fn check_compaction() -> BrewResult<()> {
-        let fs = Arc::new(MemoryFileSystem::new().await.map_err(io)?);
-        // Keep the DB-owned collector active. Shorten its WAL schedule so
-        // we can distinguish background deletions from foreground Admin GC.
-        let mut opts = settings();
-        // Compaction checkpoints pin their input files independently of GC age.
-        opts.compactor_options.as_mut().unwrap().checkpoint_lifetime = Duration::from_millis(100);
-        let wal = opts
-            .garbage_collector_options
-            .as_mut()
-            .unwrap()
-            .wal_options
-            .as_mut()
-            .unwrap();
-        wal.interval = Some(Duration::from_millis(100));
-        wal.min_age = Duration::ZERO;
-        let db = SlateLedger::connect(fs.clone(), "compact", true, false, opts).await?;
-        let (fences, initial_wal): (Vec<_>, Vec<_>) = fs
-            .list_with_metadata("compact/db/wal")
-            .await
-            .map_err(io)?
-            .into_iter()
-            .partition(|(_, m)| m.size == 0);
-        assert!(!initial_wal.is_empty());
-        assert!(!fences.is_empty());
-        let mut pinned = None;
-        let mut first_ssts = Vec::new();
-        let conflict_id = AttemptId::from_u128(5);
-        let first_key = Key {
-            namespace: Namespace::System,
-            key: vec![1],
-        };
-        let create = WriteOp::Put {
-            expected: None,
-            value: vec![1],
-        };
-        let mut expected: Vec<(AttemptId, Key, Revision)> = Vec::new();
-        // A separate L0 SST per commit triggers the native size-tiered scheduler.
-        for index in 1..=4u8 {
-            let id = AttemptId::from_u128(index.into());
-            let key = Key {
-                namespace: Namespace::System,
-                key: vec![index],
-            };
-            let mut tx = db.begin(id).await?;
-            tx.apply(
-                key.clone(),
-                WriteOp::Put {
-                    expected: None,
-                    value: vec![index],
-                },
-            )?;
-            if index == 2 {
-                tx.apply(
-                    first_key.clone(),
-                    WriteOp::Put {
-                        expected: Some(expected[0].2),
-                        value: vec![9],
-                    },
-                )?;
-            }
-            let Decision::Committed(rev) = tx.commit().await? else {
-                panic!("independent write conflicted")
-            };
-            expected.push((id, key, rev));
-            if index == 1 {
-                pinned = Some(db.snapshot().await?);
-                let mut tx = db.begin(conflict_id).await?;
-                tx.apply(first_key.clone(), create.clone())?;
-                assert_eq!(tx.commit().await?, Decision::Conflict);
-            }
-            db.0.db
-                .flush_with_options(FlushOptions {
-                    flush_type: FlushType::MemTable,
-                })
-                .await
-                .map_err(io)?;
-            if index == 1 {
-                first_ssts = fs.list("compact/db/compacted").await.map_err(io)?;
-                assert!(!first_ssts.is_empty());
-            }
-        }
-        // Prove the background collector has removed a real WAL before
-        // invoking the foreground collector. Both waits share the test timeout.
-        loop {
-            let manifest = db.0.db.manifest();
-            let remaining = fs.list("compact/db/wal").await.map_err(io)?;
-            if !manifest.compacted().is_empty()
-                && manifest.l0().is_empty()
-                && initial_wal.iter().any(|(k, _)| !remaining.contains(k))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let jobs = fs.list("compact/db/compactions").await.map_err(io)?;
-        assert!(jobs.len() > 1);
-        loop {
-            run_gc_once(fs.clone(), "compact").await?;
-            let after = fs.list("compact/db/compacted").await.map_err(io)?;
-            if first_ssts.iter().any(|k| !after.contains(k)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let retained = fs.list("compact/db/compactions").await.map_err(io)?;
-        assert!(jobs.iter().any(|k| !retained.contains(k)));
-        fs.metadata("compact/db/gc/compactions.boundary")
-            .await
-            .map_err(io)?;
-        for (key, meta) in fences {
-            assert_eq!(fs.metadata(&key).await.map_err(io)?.version, meta.version);
-        }
-        let pinned = pinned.unwrap();
-        let old = pinned.get(&first_key).await?.unwrap();
-        assert_eq!(old.value, vec![1]);
-        assert_eq!(old.revision, Some(expected[0].2));
-        assert!(pinned.get(&expected[1].1).await?.is_none());
-        drop(pinned);
-        db.close().await?;
-        let reopened = SlateLedger::open(fs, "compact").await?;
-        assert!(!reopened.0.db.manifest().compacted().is_empty());
-        assert_eq!(
-            reopened.revision().await?,
-            expected.last().map(|entry| entry.2)
-        );
-        assert_eq!(
-            reopened.decision(conflict_id).await?,
-            Some(Decision::Conflict)
-        );
-        for (id, outcome) in [
-            (expected[0].0, Decision::Committed(expected[0].2)),
-            (conflict_id, Decision::Conflict),
-        ] {
-            let mut tx = reopened.begin(id).await?;
-            tx.apply(first_key.clone(), create.clone())?;
-            assert_eq!(tx.commit().await?, outcome);
-        }
-        assert_eq!(reopened.get(&first_key).await?.unwrap().value, vec![9]);
-        for (id, key, rev) in &expected {
-            let current = if key == &first_key {
-                expected[1].2
-            } else {
-                *rev
-            };
-            assert_eq!(reopened.get(key).await?.unwrap().revision, Some(current));
-            assert_eq!(
-                reopened.decision(*id).await?,
-                Some(Decision::Committed(*rev))
-            );
-        }
-        reopened.close().await
     }
 }

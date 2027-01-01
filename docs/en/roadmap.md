@@ -694,7 +694,7 @@ cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/
 cargo tree -p brew-filesystem --edges normal
 cargo test -p brew-filesystem --test store_contract_c1_c9
 # Set AWS_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and BREW_TEST_BUCKET for a disposable MinIO bucket. Use AWS_ALLOW_HTTP=true only for local HTTP.
-cargo test --locked -p brew-ledger-slate --features s3 --lib gc_tests::s3
+cargo test --locked -p brew-ledger-slate --features s3 --lib gc::tests::s3_manifest_gc
 cargo test --locked -p brew-ledger-slate --features s3 --test s3
 cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)

@@ -95,7 +95,7 @@ The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays priv
 
 #### M1.2c-3b · Native GC and compaction
 
-`SlateLedger` starts SlateDB’s background collector on create, open and explicit takeover. The 0.19 directory defaults check every 600 seconds with a minimum file age of 300 seconds. Compaction checkpoints default to 15 minutes and can continue to protect input SSTs. Age only determines eligibility. References and resource-specific safety boundaries govern deletion. Production exposes no retention override and disables clone detachment.
+`SlateLedger` starts SlateDB’s [background collector](../../../crates/brew-ledger-slate/src/gc.rs) on create, open and explicit takeover. The 0.19 directory defaults check every 600 seconds with a minimum file age of 300 seconds. Compaction checkpoints default to 15 minutes and can continue to protect input SSTs. Age only determines eligibility. References and resource-specific safety boundaries govern deletion. Production exposes no retention override and disables clone detachment.
 
 | Resource | Policy |
 |---|---|
@@ -104,9 +104,9 @@ The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays priv
 | Zero-byte WAL fences | Set `wal_fence_options = None` to prevent a stalled writer from reusing a fenced position. |
 | `OWNER`, `IDENTITY` and transaction decisions | Ownership and identity objects live outside the database directory. Both committed and conflicting decisions remain live keys without expiry. Decisions and fences keep consuming space as attempts and handoffs accumulate. |
 
-[Fault tests](../../../crates/brew-ledger-slate/src/fs/gc.rs) resume a writer after collection of its target manifest. The underlying conditional create can succeed again. SlateDB checks the durable boundary after writing and rejects that writer. A subsequent sweep removes the orphan. Successful completion of the administrative call does not establish success of every task. Verify boundaries, actual objects and reopened state.
+Fault tests resume a writer after collection of its target manifest. The underlying conditional create can succeed again. SlateDB checks the durable boundary after writing and rejects that writer. A subsequent sweep removes the orphan. Successful completion of the administrative call does not establish success of every task. Verify boundaries, actual objects and reopened state.
 
-[Backend tests](../../../crates/brew-ledger-slate/src/gc_tests.rs) accelerate collection on isolated prefixes and verify physical manifest deletion and second-pass boundary CAS on local directories and MinIO. A local child exits immediately after its first deletion. The parent reopens and resumes collection. Zero minimum age applies only to controlled tests. These checks do not cover power loss, real cloud services or Cellar table GC.
+Backend tests accelerate collection on isolated prefixes and verify physical manifest deletion and second-pass boundary CAS on local directories and MinIO. A local child exits immediately after its first deletion. The parent reopens and resumes collection. Zero minimum age applies only to controlled tests. These checks do not cover power loss, real cloud services or Cellar table GC.
 
 ### 1.4 Standalone protocol scope
 
