@@ -177,7 +177,7 @@ pub enum LogicalPlan {
 1. **统计来源与优先级**：
    - **Per-Table Inline Stats（`<= 8 KiB` 内联于 Head Log / Checkpoint）**：表级存活行数估算、列级全局 Min/Max、Null 计数与 **`exact: bool`** 标记；
    - **Per-Table NDV HLL Sketch Blob（每列 4 KiB 12-bit HLL）**：10% 变化或 10 min 节流发布，提供各列精确度 ~1.6% 的 Distinct Count（NDV）估算；
-   - **Per-File Vortex Footer Stats（`FileEntry.stats`）**：文件级及 Part 级精确 `row_count`、`null_count`、`min`/`max`、NaN、`sum`、未压缩字节数及可合并 12-bit HLL；当查询包含分区或范围谓词时，先按裁剪后存活文件集汇总局部统计与合并 HLL，而非盲目套用全表统计；
+   - **Per-File Vortex Footer Stats（`DataFile.stats`）**：文件级及 Part 级精确 `row_count`、`null_count`、`min`/`max`、NaN、`sum`、未压缩字节数及可合并 12-bit HLL；当查询包含分区或范围谓词时，先按裁剪后存活文件集汇总局部统计与合并 HLL，而非盲目套用全表统计；
    - **`sketch_pending` 与统计缺失回退**：若表存在尚未收敛的 `sketch_pending` 文件或外部裸文件缺少统计，绝不阻塞规划；基数估计退回基于文件字节数/行宽推导的行数与保守默认选择率（等值 `1/max(NDV, 10)`、范围 `0.25`、非等值 `0.50`、通用表达式 `0.20`），且**自动将 `exact` 视为 `false`**。
 2. **严格遵守 `exact` 标记语义（元数据直答铁律）**：
    - 仅当以下 **5 项条件同时满足**时，优化器才允许将无分组的 `SELECT COUNT(*) / COUNT(non_null_col) / MIN(c) / MAX(c) FROM t` 改写为 O(1) 元数据直答（`MetadataScan`），跳过全部数据文件扫描：
@@ -271,11 +271,11 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 
 1. **会话一致性视图捕获、`commit` Pin 与读截止时间 `T`**：
    - 读路径按会话一致性策略捕获每张表已确认的 Head 版本 `(TableId, CommitNumber)`：写节点服务本地最新提交/缓冲态，只读副本通过条件 GET（`If-None-Match`，未变 304 零 body）满足视图滞后 `S`（默认 `1 s`）；**严格线性读与所有写语句的读路径强制采用 `S = 0`**；Head 确认严格受 `G = 10 s`（`HEAD_CONFIRM_DEADLINE`）约束，自发出 GET 时刻起算，超时返回 `ErrorKind::Timeout`；
-   - 固定快照时在 Cellar 登记 RAII **`CommitPinGuard`**（`ReadView` 对每张表强制 **`pin_once`** 防止自连接与事务内重复扫描静默覆盖快照），一方面驱动本地 `BufferManager` 缓存中退役块的提前安全释放（无需等待物理删除 `T`），另一方面校验 `T > max(S, G)` 并以 `checked_add` 预计算该视图的绝对保留截止时刻 `deadline = confirm_start + T - max(S, G)`（`T = 1 h`），缓存多表 `earliest_deadline` 供每 Morsel O(1) 核验；
+   - 固定快照时在 Cellar 登记 RAII **`CommitPinGuard`**（事务对每张表强制 **`pin_once`** 防止自连接与事务内重复扫描静默覆盖快照），一方面驱动本地 `BufferManager` 缓存中退役块的提前安全释放（无需等待物理删除 `T`），另一方面校验 `T > max(S, G)` 并以 `checked_add` 预计算该视图的绝对保留截止时刻 `deadline = confirm_start + T - max(S, G)`（`T = 1 h`），缓存多表 `earliest_deadline` 供每 Morsel O(1) 核验；
    - **严格超时与缺失对象语义（不变量 I4、I7）**：扫描每领取新 Morsel 或发起新对象读前核对截止时间，一旦 `now >= deadline` 立即中止并返回类型化错误 **`ErrorKind::QueryExpired`**；任何已提交 `TableState` 引用的 `.vortex`、Deletion Vector、主键 SST 或 Blob 缺失或校验失败（含 ETag `If-Match` 不匹配或 BLAKE3/CRC32C 损坏）必须立即返回 **`ErrorKind::DataFileMissing` / `ErrorKind::DataFileUnreadable` / `ErrorKind::Corruption`**，**绝不静默跳过或返回不完整结果**。
 2. **统一三源快照合并扫描**：
    同一 `(TableId, CommitNumber)` 视图下的 `PhysicalTableScan` 无缝融合三类物理来源并保持严格一致的 `seq` 可见性（文件/Part 级先以 `RangeVisibility::{AllVisible, NoneVisible, Mixed}` 快速分类跳过无需逐行检查的区间）：
-   - **已提交不可变 `.vortex` 文件**：由 `TableStorage::prune` 综合 `PartitionSpec`、文件级/Part 级 `FileEntry.stats`、静态谓词与就绪的 Runtime Bloom/Min-Max Filter 生成待扫 `ScanSplit` 列表；
+   - **已提交不可变 `.vortex` 文件**：由 `TableStorage::prune` 综合 `PartitionSpec`、文件级/Part 级 `DataFile.stats`、静态谓词与就绪的 Runtime Bloom/Min-Max Filter 生成待扫 `ScanSplit` 列表；
    - **对象与内联 Deletion Vector**：针对每个存活文件先按 `0 < del_seq <= seq_high_water` 裁剪叠加的 Position DV 与 Key DV（含 `delete_<uuidv7>.arrow` 中带逐键 `delete_sequence` 的合并文件与 `<= 4 KiB` 的 `AddInlineDeleteFiles` 内联向量），取本快照内有效最大 `effective_del_seq`（防止快照外更新墓碑掩盖快照内删除），强制有效行 `row_seq > 0` 并构造 64-bit 初始存活 `Selection` 位图，统一隐藏所有 `row_seq <= effective_del_seq`（含 `row_seq == del_seq`，且无更高 `reinsert_seq`）的失效行；
    - **写节点 Mem-tier 与 Head Log 内联小写入**：若当前快照包含未下沉为 `.vortex` 的 Mem-tier 内存段或 Head Log 内联小记录（含当前显式事务的私有写缓冲，满足读己之写），按 `seq` 可见性（及覆盖它们的更高 `seq` 键墓碑）作为额外扫描 Split 产出标准 `Chunk`，对上层算子完全透明。
 3. **Vortex Row Group / Part 裁剪与两层延迟物化**：

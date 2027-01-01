@@ -116,7 +116,7 @@ Server 独立推进异步网络 I/O、连接与握手限制、协议分帧和控
 
 ### 优化器、统计信息与运行时协同
 
-**统计信息分层与生命周期。** 内核严格区分裁剪证据（必须与当前读视图一致，绝不过期）与代价估算统计（允许滞后，缺失时按保守默认值回退）。Cellar 在写出 `.vortex` 文件时由 Footer 同步生成文件级统计（行数、字节数、Null 计数、精确 Min/Max、NaN、Sum、未压缩大小及可合并 12-bit HLL/KMV Sketch）并直接写入 `FileEntry.stats`（读者永不回写）；表级聚合统计在 `<= 8 KiB` 时内联进 Head Log 记录，NDV HLL Sketch 存为 Blob 并按 10% 变化或 10 min 节流发布（配 `sketch_pending` 后台收敛与全量 Compaction 单记录替换）；高级统计（直方图/Top-K）按需异步生成。统计缺失不阻塞提交与查询。
+**统计信息分层与生命周期。** 内核严格区分裁剪证据（必须与当前读视图一致，绝不过期）与代价估算统计（允许滞后，缺失时按保守默认值回退）。Cellar 在写出 `.vortex` 文件时由 Footer 同步生成文件级统计（行数、字节数、Null 计数、精确 Min/Max、NaN、Sum、未压缩大小及可合并 12-bit HLL/KMV Sketch）并直接写入 `DataFile.stats`（读者永不回写）；表级聚合统计在 `<= 8 KiB` 时内联进 Head Log 记录，NDV HLL Sketch 存为 Blob 并按 10% 变化或 10 min 节流发布（配 `sketch_pending` 后台收敛与全量 Compaction 单记录替换）；高级统计（直方图/Top-K）按需异步生成。统计缺失不阻塞提交与查询。
 
 **阶段化逻辑优化与受控共享物化。** 逻辑优化器采用确定性规则流水线加专用代价连接重排：先执行规范化、常量折叠与通用关联子查询去相关（将关联子查询改写为 Semi/Anti/Mark/Delim Join），再执行列裁剪、谓词下推、等价类传递与 Limit/TopN 下推，随后基于统计估算基数并选定单一逻辑连接树，最后做冗余排序与投影消除。单次引用的 CTE 默认内联以便裁剪穿透；多次引用的 CTE 及去相关共享子树（如 `DelimJoin`）采用**受控的共享物化边界**，优化器按代价或显式 `MATERIALIZED` / `NOT MATERIALIZED` 提示决定内联或物化。物化点在物理层表现为本次执行内的可 Spill 共享 Sink，最后消费方结束后即按第 5 节释放，不做跨查询结果缓存。
 
@@ -409,13 +409,13 @@ Cellar 与 `brew-ledger` 制定各自的维护策略。Runtime 统一调度维�
       +-- checkpoints/<commit> (content-defined incremental Checkpoint Pack, MAX_PACKS = 16)
       +-- leases/writer.json (+ -request.json)
       +-- data/<table_id>/
-          +-- <write_id>_<n>.vortex (flat immutable Vortex data files + footer stats in FileEntry)
+          +-- <write_id>_<n>.vortex (flat immutable Vortex data files + footer stats in DataFile)
           +-- deletions/delete_<uuidv7>.arrow (merged key/pos DVs; <= 4 KiB inline via AddInlineDeleteFiles)
           +-- index/pk/<file_id>.sst (4 KiB-aligned full-table PK LSM-SST, hosted in Head Log & Checkpoint)
           +-- blobs/<uuidv7> (schema, table stats > 8 KiB, NDV HLL sketches, global dict blocks)
 ```
 
-数据文件、Deletion Vector 与主键 SST 一律直接写入终态键，零 `_staging/` 拷贝；已提交 `TableState` 是存活集的唯一权威，读/写/Compaction 严禁执行目录 `LIST`。统计信息由写者在写 `.vortex` 时同步提取自 Footer 并录入 `FileEntry.stats`；表级统计 `<= 8 KiB` 内联，NDV HLL Sketch 存 Blob 按 10% 变化或 10 min 节流发布，读者零写入。
+数据文件、Deletion Vector 与主键 SST 一律直接写入终态键，零 `_staging/` 拷贝；已提交 `TableState` 是存活集的唯一权威，读/写/Compaction 严禁执行目录 `LIST`。统计信息由写者在写 `.vortex` 时同步提取自 Footer 并录入 `DataFile.stats`；表级统计 `<= 8 KiB` 内联，NDV HLL Sketch 存 Blob 按 10% 变化或 10 min 节流发布，读者零写入。
 
 ### 文件、行身份、Mem-tier 与 Deletion Vector
 
@@ -437,7 +437,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 
 ### 分区、排序与显式时间列 TTL
 
-**单表分区（无分区子表）。** 声明 `PartitionSpec` 的表仍是单条 Head Log 中的单张表，写入按分区拆文件并标记 `FileEntry.partition`，**跨分区写入为单条原子 Head 记录**（零跨表 2PC 开销）。分区列独立于主键，全表维持主键唯一性；仅凭主键跨分区迁移在同一 Head 记录中屏蔽旧副本、写出新副本并追加主键 L0 SST。
+**单表分区（无分区子表）。** 声明 `PartitionSpec` 的表仍是单条 Head Log 中的单张表，写入按分区拆文件并标记 `DataFile.partition`，**跨分区写入为单条原子 Head 记录**（零跨表 2PC 开销）。分区列独立于主键，全表维持主键唯一性；仅凭主键跨分区迁移在同一 Head 记录中屏蔽旧副本、写出新副本并追加主键 L0 SST。
 
 **Sort Order 约束单个文件。** `TableState` 记录每文件实际的 `sort_order_id`；只有严格证明全部候选存活文件顺序兼容且 `[min, max]` 互斥时才可省略全局排序。
 

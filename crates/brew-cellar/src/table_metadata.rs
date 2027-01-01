@@ -1,0 +1,329 @@
+//! Checked table metadata. Version numbers are local to the table and independent
+//! of SQL schema identities, commit numbers and row sequence numbers.
+use brew_common::{
+    BrewError, BrewResult, ColumnId, Field, LogicalType, TableConfigOverrides, TableId,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableFeatures {
+    pub reader: BTreeSet<String>,
+    pub writer: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub id: ColumnId,
+    pub field: Field,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSchema {
+    pub id: u32,
+    pub columns: Vec<Column>,
+}
+
+impl TableSchema {
+    pub fn column(&self, id: ColumnId) -> Option<&Column> {
+        self.columns.iter().find(|col| col.id == id)
+    }
+
+    fn require(&self, id: ColumnId) -> BrewResult<&Field> {
+        self.column(id).map(|col| &col.field).ok_or_else(|| {
+            BrewError::invalid_input(format!("column {id} missing in table schema {}", self.id))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartitionTransform {
+    Identity,
+    Year,
+    Month,
+    Day,
+    Hour,
+    Bucket(u32),
+    Truncate(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PartitionField {
+    pub source_id: ColumnId,
+    pub transform: PartitionTransform,
+}
+
+/// An empty field list describes an unpartitioned file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionSpec {
+    pub id: u32,
+    pub fields: Vec<PartitionField>,
+}
+
+impl PartitionSpec {
+    /// Check all transforms against the same schema used to write a file.
+    pub fn validate(&self, schema: &TableSchema) -> BrewResult<()> {
+        use LogicalType::*;
+        use PartitionTransform::*;
+        let mut seen = BTreeSet::new();
+        for field in &self.fields {
+            let ty = &schema.require(field.source_id)?.logical_type;
+            let valid = match field.transform {
+                Identity => ty.is_hashable(),
+                Year | Month | Day => matches!(ty, Date32 | Timestamp { .. }),
+                Hour => matches!(ty, Timestamp { .. }),
+                Bucket(n) => n > 0 && ty.is_hashable(),
+                Truncate(n) => {
+                    n > 0
+                        && matches!(
+                            ty,
+                            Int8 | Int16
+                                | Int32
+                                | Int64
+                                | Int128
+                                | UInt8
+                                | UInt16
+                                | UInt32
+                                | UInt64
+                                | Decimal128 { .. }
+                                | Utf8
+                                | Binary
+                        )
+                }
+            };
+            if !valid || !seen.insert(field) {
+                return Err(BrewError::invalid_input(format!(
+                    "invalid or duplicate partition field {field:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortField {
+    pub source_id: ColumnId,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// An empty field list carries no ordering guarantee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortOrder {
+    pub id: u32,
+    pub fields: Vec<SortField>,
+}
+
+impl SortOrder {
+    pub fn validate(&self, schema: &TableSchema) -> BrewResult<()> {
+        let mut seen = BTreeSet::new();
+        for field in &self.fields {
+            if !schema.require(field.source_id)?.logical_type.is_orderable()
+                || !seen.insert(field.source_id)
+            {
+                return Err(BrewError::invalid_input("invalid or duplicate sort field"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TtlSpec {
+    pub timestamp_column_id: ColumnId,
+    pub retention_ms: u64,
+}
+
+/// Unchecked input. Schema versions include the full history in increasing ID order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableMetadataParts {
+    pub table_id: TableId,
+    pub format_version: u32,
+    pub features: TableFeatures,
+    pub schemas: Vec<TableSchema>,
+    pub current_schema_id: u32,
+    pub last_column_id: ColumnId,
+    pub primary_key: Vec<ColumnId>,
+    pub partition_specs: Vec<PartitionSpec>,
+    pub default_partition_spec_id: u32,
+    pub sort_orders: Vec<SortOrder>,
+    pub default_sort_order_id: u32,
+    pub ttl: Option<TtlSpec>,
+    pub properties: TableConfigOverrides,
+}
+
+/// Immutable metadata validated for reading. Writers must also call
+/// [Self::validate_write] to check any additional write requirements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableMetadata(TableMetadataParts);
+
+impl TableMetadata {
+    pub fn try_new(parts: TableMetadataParts) -> BrewResult<Self> {
+        if parts.format_version != 1 {
+            return Err(BrewError::unsupported(format!(
+                "Cellar format {}",
+                parts.format_version
+            )));
+        }
+        for feature in parts.features.reader.iter().chain(&parts.features.writer) {
+            if feature.trim().is_empty() {
+                return Err(BrewError::invalid_input("empty table feature"));
+            }
+        }
+        if let Some(feature) = parts.features.reader.first() {
+            return Err(BrewError::unsupported(format!(
+                "required reader feature {feature}"
+            )));
+        }
+        if parts.table_id.is_nil() {
+            return Err(BrewError::invalid_input("nil table ID"));
+        }
+        validate_schemas(&parts)?;
+        let table = Self(parts);
+        let current = table.current_schema();
+        if let Some(ttl) = &table.0.ttl {
+            let field = current.require(ttl.timestamp_column_id)?;
+            if ttl.retention_ms == 0
+                || field.nullable
+                || !matches!(field.logical_type, LogicalType::Timestamp { .. })
+            {
+                return Err(BrewError::invalid_input(
+                    "TTL requires positive retention and a non-null timestamp",
+                ));
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for spec in &table.0.partition_specs {
+            if !ids.insert(spec.id) || !table.0.schemas.iter().any(|s| spec.validate(s).is_ok()) {
+                return Err(BrewError::invalid_input(
+                    "duplicate or invalid partition spec",
+                ));
+            }
+        }
+        table
+            .partition_spec(table.0.default_partition_spec_id)
+            .ok_or_else(|| BrewError::invalid_input("missing default partition spec"))?
+            .validate(current)?;
+        ids.clear();
+        for order in &table.0.sort_orders {
+            if !ids.insert(order.id) || !table.0.schemas.iter().any(|s| order.validate(s).is_ok()) {
+                return Err(BrewError::invalid_input("duplicate or invalid sort order"));
+            }
+        }
+        table
+            .sort_order(table.0.default_sort_order_id)
+            .ok_or_else(|| BrewError::invalid_input("missing default sort order"))?
+            .validate(current)?;
+        Ok(table)
+    }
+
+    pub fn validate_write(&self) -> BrewResult<()> {
+        if let Some(feature) = self.0.features.writer.first() {
+            return Err(BrewError::unsupported(format!(
+                "required writer feature {feature}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn parts(&self) -> &TableMetadataParts {
+        &self.0
+    }
+    pub fn table_id(&self) -> TableId {
+        self.0.table_id
+    }
+    pub fn primary_key(&self) -> &[ColumnId] {
+        &self.0.primary_key
+    }
+    pub fn current_schema(&self) -> &TableSchema {
+        self.0.schemas.last().expect("validated current schema")
+    }
+    pub fn schema(&self, id: u32) -> Option<&TableSchema> {
+        self.0
+            .schemas
+            .binary_search_by_key(&id, |s| s.id)
+            .ok()
+            .map(|i| &self.0.schemas[i])
+    }
+    pub fn partition_spec(&self, id: u32) -> Option<&PartitionSpec> {
+        self.0.partition_specs.iter().find(|s| s.id == id)
+    }
+    pub fn sort_order(&self, id: u32) -> Option<&SortOrder> {
+        self.0.sort_orders.iter().find(|s| s.id == id)
+    }
+}
+
+// SQL coercions can depend on the actual values. Metadata-only widening
+// must preserve every representable value and its ordering. In particular,
+// converting days or timestamp ticks to a finer unit can overflow.
+fn can_evolve(old: &LogicalType, new: &LogicalType) -> bool {
+    use LogicalType::*;
+    old == new
+        || match (old, new) {
+            (Float32, Float64) => true,
+            (
+                Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
+                Int16 | Int32 | Int64 | Int128 | UInt16 | UInt32 | UInt64,
+            )
+            | (Decimal128 { .. }, Decimal128 { .. }) => old.can_implicitly_cast_to(new),
+            _ => false,
+        }
+}
+
+fn validate_schemas(parts: &TableMetadataParts) -> BrewResult<()> {
+    if parts.schemas.last().map(|s| s.id) != Some(parts.current_schema_id)
+        || parts.schemas.windows(2).any(|w| w[0].id >= w[1].id)
+    {
+        return Err(BrewError::invalid_input(
+            "expected ordered schemas ending at current ID",
+        ));
+    }
+    let pk: BTreeSet<_> = parts.primary_key.iter().copied().collect();
+    if pk.len() != parts.primary_key.len() {
+        return Err(BrewError::invalid_input("duplicate primary key column"));
+    }
+    let mut previous = BTreeMap::<ColumnId, &Field>::new();
+    let mut high = ColumnId::ZERO;
+    for schema in &parts.schemas {
+        if schema.columns.is_empty() {
+            return Err(BrewError::invalid_input("empty table schema"));
+        }
+        let mut names = BTreeSet::new();
+        let mut current = BTreeMap::new();
+        for Column { id, field } in &schema.columns {
+            field.logical_type.validate()?;
+            if field.name.trim().is_empty()
+                || matches!(field.logical_type, LogicalType::Null)
+                || !names.insert(&field.name)
+                || current.insert(*id, field).is_some()
+            {
+                return Err(BrewError::invalid_input("invalid or duplicate column"));
+            }
+            if let Some(old) = previous.get(id) {
+                if (old.nullable && !field.nullable)
+                    || !can_evolve(&old.logical_type, &field.logical_type)
+                {
+                    return Err(BrewError::invalid_input("incompatible column evolution"));
+                }
+            } else if *id <= high {
+                return Err(BrewError::invalid_input("reused column ID"));
+            }
+        }
+        for id in &pk {
+            let field = schema.require(*id)?;
+            if field.nullable || !field.logical_type.is_orderable() {
+                return Err(BrewError::invalid_input(
+                    "primary key requires non-null orderable columns",
+                ));
+            }
+        }
+        high = high.max(*current.last_key_value().unwrap().0);
+        previous = current;
+    }
+    if parts.last_column_id < high {
+        return Err(BrewError::invalid_input(
+            "last column ID below allocated ID",
+        ));
+    }
+    Ok(())
+}

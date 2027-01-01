@@ -116,7 +116,7 @@ Logical and physical stages **share one expression node definition**, distinguis
 
 ### Optimizer, statistics, and runtime cooperation
 
-**Statistics tiers and lifecycle.** The kernel strictly separates pruning evidence (which must match the active read view and never go stale) from cost-estimation statistics (which may lag and fall back to conservative defaults). While writing `.vortex` files, Cellar extracts file-level statistics synchronously from the footer (rows, bytes, null counts, exact min/max, NaN flags, sum, uncompressed size, and mergeable 12-bit HLL/KMV sketches) and stores them directly in `FileEntry.stats` (readers never write back). Table-level aggregates inline up to `8 KiB` in the Head Log record, while NDV HLL sketches live in blobs throttled at 10% delta or 10 min (with `sketch_pending` background convergence and single-record replacement on full compaction). Advanced statistics (histograms, top-K) generate asynchronously on demand and never block commits or queries.
+**Statistics tiers and lifecycle.** The kernel strictly separates pruning evidence (which must match the active read view and never go stale) from cost-estimation statistics (which may lag and fall back to conservative defaults). While writing `.vortex` files, Cellar extracts file-level statistics synchronously from the footer (rows, bytes, null counts, exact min/max, NaN flags, sum, uncompressed size, and mergeable 12-bit HLL/KMV sketches) and stores them directly in `DataFile.stats` (readers never write back). Table-level aggregates inline up to `8 KiB` in the Head Log record, while NDV HLL sketches live in blobs throttled at 10% delta or 10 min (with `sketch_pending` background convergence and single-record replacement on full compaction). Advanced statistics (histograms, top-K) generate asynchronously on demand and never block commits or queries.
 
 **Staged logical optimization and controlled shared materialization.** The logical optimizer runs a deterministic rule pipeline followed by dedicated cost-based join ordering: normalization, constant folding, and general correlated subquery unnesting (rewriting correlated subqueries into Semi, Anti, Mark, or Delim joins); projection and predicate pushdown, equivalence class propagation, and Limit/TopN pushdown; statistics-based cardinality estimation and selection of a single logical join tree; and post-processing to remove redundant sorts and projections. Single-reference CTEs inline by default so pruning and pushdown pass through. Multi-reference CTEs and shared unnesting subplans (such as `DelimJoin`) use a **controlled shared materialization boundary**, where the optimizer chooses inlining or materialization by cost or explicit `MATERIALIZED` / `NOT MATERIALIZED` hints. Physically, materialization is a per-execution spillable shared Sink reclaimed once its last consumer finishes per section 5, with no cross-query result caching.
 
@@ -409,13 +409,13 @@ Each table owns an independent directory `cellar/v1/tables/<slug>-<uuidv7>/` and
       +-- checkpoints/<commit> (content-defined incremental Checkpoint Pack, MAX_PACKS = 16)
       +-- leases/writer.json (+ -request.json)
       +-- data/<table_id>/
-          +-- <write_id>_<n>.vortex (flat immutable Vortex data files + footer stats in FileEntry)
+          +-- <write_id>_<n>.vortex (flat immutable Vortex data files + footer stats in DataFile)
           +-- deletions/delete_<uuidv7>.arrow (merged key/pos DVs; <= 4 KiB inline via AddInlineDeleteFiles)
           +-- index/pk/<file_id>.sst (4 KiB-aligned full-table PK LSM-SST, hosted in Head Log & Checkpoint)
           +-- blobs/<uuidv7> (schema, table stats > 8 KiB, NDV HLL sketches, global dict blocks)
 ```
 
-Data files, Deletion Vectors, and primary-key SSTs write directly at final keys with zero `_staging/` copies; committed `TableState` is the sole authority for live files (reads, writes, and compaction never call `LIST`). Per-file stats copy from the Vortex footer into `FileEntry.stats` at commit; per-table stats inline up to `8 KiB` and NDV HLL sketches store in blobs throttled at 10% change or 10 min, with zero reader writes.
+Data files, Deletion Vectors, and primary-key SSTs write directly at final keys with zero `_staging/` copies; committed `TableState` is the sole authority for live files (reads, writes, and compaction never call `LIST`). Per-file stats copy from the Vortex footer into `DataFile.stats` at commit; per-table stats inline up to `8 KiB` and NDV HLL sketches store in blobs throttled at 10% change or 10 min, with zero reader writes.
 
 ### Files, row identity, Mem-tier, and Deletion Vectors
 
@@ -437,7 +437,7 @@ Cellar retains BrewDB's in-house **4 KiB-aligned full-table primary-key LSM-SST 
 
 ### Partitioning, sorting, and explicit time-column TTL
 
-**Single-table partitioning (no child partition tables).** A `PartitionSpec` table remains one table on one Head Log with files tagged in `FileEntry.partition`; **cross-partition writes commit in one atomic Head record** (zero 2PC overhead). Partitioning is independent of the full-table unique primary key; cross-partition PK updates hide the old copy, write the replacement, and append an L0 PK SST in one Head record.
+**Single-table partitioning (no child partition tables).** A `PartitionSpec` table remains one table on one Head Log with files tagged in `DataFile.partition`; **cross-partition writes commit in one atomic Head record** (zero 2PC overhead). Partitioning is independent of the full-table unique primary key; cross-partition PK updates hide the old copy, write the replacement, and append an L0 PK SST in one Head record.
 
 **Sort Order applies per file.** `TableState` records each file's `sort_order_id`; global sort elimination is permitted only when all candidate live files share a compatible order with pairwise disjoint `[min, max]` ranges.
 

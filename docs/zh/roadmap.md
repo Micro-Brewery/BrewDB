@@ -214,7 +214,7 @@ flowchart LR
 - **前置依赖**：无（首期起点）。
 - **核心交付内容**（依据 [workspace.md](design/workspace.md) 第 2–6 节）：
   - 初始化 `crates/`（19 个库）与 `bins/`（`brewdb`、`brewtap`）物理目录结构与根 `Cargo.toml` 共享依赖；
-  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-cellar::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
+  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{Snapshot, GenerationId, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-cellar::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
   - 在 `xtask` 与 `deny.toml` 落地 8 条架构依赖护栏自动化校验脚本（基于 `cargo metadata --format-version 1` 与 `cargo-deny`）。
 - **强制自动化验收门禁**：
   - `cargo check --workspace --all-targets` 零警告通过；
@@ -306,8 +306,10 @@ flowchart LR
 
 #### `M2.1` · Cellar 元数据模型与 Catalog 契约
 
-- **前置依赖**：`M1.4`。在 `brew-cellar` 定义 [CellarCatalog](design/ledger-txn.md)、Action、读视图、快照和 Checkpoint 的逻辑语义。接口覆盖目录操作、版本加载、提交与决议查询，不暴露后端路径或 ETag。
-  - 实现 `brew-cellar` 的 `TableState` 与确定性纯函数 `apply(state, record)`（校验规则在 Writer 构建期、回放期永不破坏旧日志，不变量 I8）以及严格分离的 `CommitNumber`（`commit`）与 `SequenceNumber`（`seq`）双重编号（维护绝不抽新 `seq`，不变量 I9）；
+- **前置依赖**为 `M1.4`。在 `brew-cellar` 内分三步完成。
+- **M2.1a · 表定义与文件元数据**。实现 [TableMetadata 与 DataFile](design/cellar.md#cellar-metadata)。验证格式与读写特性、稳定列身份、主键、TTL、分区和排序规则的历史引用及文件代际。运行 `cargo test -p brew-cellar`。
+- **M2.1b · 状态与回放**。实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
+- **M2.1c · 目录与快照**。定义 [CellarCatalog](design/ledger-txn.md) 的命名空间与表操作、按版本加载 `Snapshot`、条件提交与决议查询。接口不暴露后端路径或 ETag。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。
 
 #### `M2.2` · Catalog 逻辑模型与 BrewCatalog 持久化映射
@@ -377,7 +379,7 @@ flowchart LR
 - **前置依赖**：`M2.7`。
 - **核心交付内容**（依据 [cellar.md](design/cellar.md) 第 5.2–5.3 节、第 6.1 节与第 7 节）：
   - 实现基于 `ColumnId(u32)` 的 Metadata-only Schema Evolution（冻结 `initial_default`、可变 `write_default`、改名保 ID、删后重建新 ID、无损保序扩宽）、单表 `PartitionSpec`（跨分区单记录原子提交）、`SortOrderSpec` 演进、可选 `global_dictionary_v1` 与 `3-gram` 辅助跳过段；
-  - 实现 Per-File 同步统计录入 `FileEntry.stats`、Per-Table `<= 8 KiB` 内联统计 + 10%/10 min 节流 NDV HLL Sketch Blob + `sketch_pending` 后台/重启收敛；
+  - 实现 Per-File 同步统计录入 `DataFile.stats`、Per-Table `<= 8 KiB` 内联统计 + 10%/10 min 节流 NDV HLL Sketch Blob + `sketch_pending` 后台/重启收敛；
   - 实现显式时间列 `TtlSpec` 三级加速（分区/文件/行级 DV）分批原子清理（保护并发救回行与未选迟到行）；
   - 基于 `brew-pipeline`（`Background` 优先级 25% 配额）实现原地水平 `ReplaceFiles`（含 `ApplyError::Lost` 竞态处理、1 s Commit Joining、有主键表同步发 L0 位置迁移 SST）、垂直/全量 Compaction（单记录替换统计与 HLL）、旁路维护失竞四分类（[ledger-txn.md](design/ledger-txn.md) 第 8.1 节）及 100% 复用的手动 `REWRITE` 流水线。
 - **强制自动化验收门禁**（[cellar.md](design/cellar.md) 第 8.2 节第 6、7、9 项）：
@@ -624,7 +626,7 @@ M2.3 通过后可以启动。以下五项沿用原有的独立协议验收。ON.
 - **Crates** · `brew-cellar`, `xtask`
 - **前置依赖**：`ON.4`、`M2.8`。
 - **核心交付内容**（依据 [ledger-txn.md](design/ledger-txn.md) 第 10 节与 [cellar.md](design/cellar.md) 第 6.2 节）：
-  - 实现读者全程零写入的三段式 GC：① 日志低于 `floor` 满 `10 min` 按名清理（两阶段存储时钟戳 + `floor_checkpoint` BLAKE3 防复生校验）；② 退役数据/DV/SST/Blob 满 `T + T/12` 按名批量删除（每批 `<= 250` 键）后 `ForgetRetired` + `ForgetSnapshots`、`commit` Pin 提前释放本地缓存、`dropped` 标记跨重启清理；③ 孤儿扫描每表至多每 `15 min` `LIST` 一次，满 `1 h` 对象仅经租约保护的 `RetireFiles` 退役并中止未完成分片（停机最多等 `10 s` 自中止）；
+  - 实现读者全程零写入的三段式 GC：① 日志低于 `floor` 满 `10 min` 按名清理（两阶段存储时钟戳 + `floor_checkpoint` BLAKE3 防复生校验）；② 退役数据/DV/SST/Blob 满 `T + T/12` 按名批量删除（每批 `<= 250` 键）后 `ForgetRetired` + `ForgetGenerations`、`commit` Pin 提前释放本地缓存、`dropped` 标记跨重启清理；③ 孤儿扫描每表至多每 `15 min` `LIST` 一次，满 `1 h` 对象仅经租约保护的 `RetireFiles` 退役并中止未完成分片（停机最多等 `10 s` 自中止）；
   - 建立覆盖 **I1–I16** 的有限状态机模型检验与 Trace 回放框架。
 - **强制自动化验收门禁**（[ledger-txn.md](design/ledger-txn.md) 第 10.2 节与 [cellar.md](design/cellar.md) 第 8.2 节第 8 项）：
   - **正例（`holds`）**：并发写者/读者/旁路维护/GC/崩溃/接管/丢应答/时钟偏移全交错下 I1–I16 零违例；
