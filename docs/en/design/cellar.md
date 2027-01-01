@@ -8,6 +8,18 @@ This document extends [Product Positioning and Design Goals (L0)](../arch/goal.m
 
 ## 1. Cellar module boundaries, unified storage path, and final-key writes
 
+<a id="catalog-contract"></a>
+### Hierarchical catalogs, table handles and snapshots
+
+M2.1c defines the asynchronous, dynamically dispatched `CellarCatalog` in [catalog.rs](../../../crates/brew-cellar/src/catalog.rs). Tests use a private in-memory adapter. Durable recovery is a later acceptance gate for each backend.
+
+- **Names.** `NamespaceIdent` is a nonempty sequence of segments. `["a.b"]` and `["a", "b"]` are distinct. List direct children with `None` for the root. `TableIdent` stores the table name separately. BrewDB owns SQL parsing, case rules and managed depth restrictions. Initially only empty namespaces can be renamed or dropped.
+- **Handles.** [Table](../../../crates/brew-cellar/src/table.rs) holds the name at open, stable `TableId` and shared Catalog. Create and open resolve identity once. Later operations use that ID across renames. Recreation requires a fresh ID. Dropping or renaming by name must match the expected ID.
+- **Versions.** [Snapshot](../../../crates/brew-cellar/src/snapshot.rs) pins one `Arc<TableState>`. Latest reads follow catalog consistency policy. Exact reads return the requested commit or an error. Loading history must never restart its retention window. The backend must establish continued protection of referenced files. Clones share a local pin until the last reference drops. Remote GC remains subject to retention.
+- **Transactional reads.** `SnapshotSet` pins each table once and rejects replacement. Select versions independently in one monotonic clock domain. Linux uses `CLOCK_BOOTTIME` by default. Other platforms must supply a shared suspend-aware clock via `Snapshot::with_clock`. Never reuse boot-relative values after a restart. Cache the earliest deadline for constant-time checks before a new Morsel. See section 4.
+- **Publication.** `commit_many` takes a nonempty group with distinct tables and one attempt ID. Check each next commit number, publish all changes under one decision and return snapshots in input order. Single-table commits reuse this path. A confirmed conflict publishes nothing. After a lost response, keep the attempt ID and call `resolve` for `Committed` or `Aborted`. `None` remains unresolved. An attempt cannot identify a different payload. Atomic writes do not imply cross-table snapshot isolation.
+- **File numbers.** Confirm `reserve_file_seq` independently per table without changing commit or row sequence numbers. Never restore the allocation bound from historical snapshots.
+
 ### 1.1 Crate responsibilities and catalog boundary
 
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
@@ -17,7 +29,7 @@ This document extends [Product Positioning and Design Goals (L0)](../arch/goal.m
 
 ### Catalog and table engine
 
-`brew-cellar` owns the table format, Actions, `TableState`, snapshots, reads and writes, primary-key indexes and maintenance. Its `catalog` module defines `CellarCatalog`. The `object_native` submodule implements `ObjectNativeCatalog` with registry, Head Log, leases, checkpoints and cross-table 2PC. These ship inside Cellar without separate log or native catalog crates.
+`brew-cellar` owns the table format, Actions, `TableState`, snapshots, reads and writes, primary-key indexes and maintenance. Its `catalog` module defines `CellarCatalog`. The planned `object_native` submodule will implement `ObjectNativeCatalog` with registry, Head Log, leases, checkpoints and cross-table 2PC. These ship inside Cellar without separate log or native catalog crates.
 
 BrewDB injects `BrewCatalog`. Table operations and maintenance consume confirmed views, versions and commit outcomes. GC derives reachability from the selected catalog. Managed operation never scans standalone log directories. See the [Catalog contract](ledger-txn.md) for ownership and failure recovery.
 

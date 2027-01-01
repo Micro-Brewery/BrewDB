@@ -34,6 +34,8 @@
 
 `CellarCatalog` 由 `brew-cellar` 定义，覆盖命名空间和表的创建、枚举、加载、重命名与删除，按版本加载读视图、校验预期版本、提交变更和查询不确定写的结果。调用方提交逻辑变更，无需持有 ETag 或拼装 Head 路径。两种实现共享 Action 语义、确定性回放、冲突规则和快照可见性。跨表写必须全成或全败，不承诺跨表快照隔离。
 
+M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog 内对一组表提交提供单一决议。表的名称仅在打开时解析，后续访问使用稳定 ID。按提交号读取历史由 Catalog 的保留历史支持，不能把表提交号转换成 Ledger Revision。
+
 ### 1.3 托管提交与恢复
 
 1. 先写入不可变文件并确认可读。提交携带稳定表 ID、预期版本、尝试 ID、Action 及新文件引用。
@@ -480,12 +482,12 @@ sequenceDiagram
 
 ## 9. `brew-catalog` 命名空间、依赖与 DDL 原子发布
 
-`brew-catalog` 复用 DuckDB 风格命名空间与稳定标识规范，其持久化统一归口到 Cellar 的 `catalog/` Name Registry Head Log 与受影响表的 Head Log：
+托管模式下，`brew-catalog` 将 SQL 名称、对象身份、依赖和对应 Cellar 元数据统一持久化到 Ledger。独立模式的 Name Registry 只负责其自身目录。
 
-1. **`CatalogSet` 分组与稳定 `UUIDv7`**：同 Schema 内按“表与视图 / 标量·聚合·专用窗口函数 / 表函数 / 索引 / 序列 / 类型”六组隔离冲突；删除后同名重建必铸新 `UUIDv7`（表同步铸造新目录 `tables/<slug>-<uuidv7>/`），绝不凭名称继承旧依赖。
+1. **`CatalogSet` 分组与稳定 `UUIDv7`**：同 Schema 内按“表与视图 / 标量·聚合·专用窗口函数 / 表函数 / 索引 / 序列 / 类型”六组隔离冲突；删除后同名重建必铸新 `UUIDv7`，绝不凭名称继承旧依赖。
 2. **三级名称与 `search_path` 解析**：一段名依次查会话 `temp` → `search_path` → 当前库默认 Schema → `system` 视图（未限定 `CREATE TABLE` 永落 `search_path[0]`）；二段名 `x.orders` 严格执行库名/Schema 名歧义检测（同时匹配二者即立即报 `ErrorKind::Binding` 要求三段名）；三段名精确直达目标。
-3. **对象依赖与预备语句失效（`ResolutionFingerprint`）**：反向依赖随目录 Action 持久化在 `catalog/` Head Log 中，破坏性 DDL 须在同一事务中原子校验或级联处理；预备语句每次执行前校验已绑定 `(TableId, schema_version)` 及所有一/二段名解析指纹，遇路径变更或同名临时表遮蔽立即重绑定。
-4. **DDL 原子发布**：SQL DDL 通过库内事务与 `brew-cellar` 协同——新建表先初始化新表目录及 Head Log，再在 `catalog/` Name Registry 中条件注册（守卫该名称未绑定）；单表 `ALTER TABLE`（Metadata-only Schema Evolution 等）在目标表 Head Log 与目录状态间保持一致；跨表 DDL 走 2PC。
+3. **对象依赖与预备语句失效（`ResolutionFingerprint`）**：反向依赖由 Ledger 持久化，破坏性 DDL 须在同一事务中原子校验或级联处理；预备语句每次执行前校验已绑定 `(TableId, schema_version)` 及所有一/二段名解析指纹，遇路径变更或同名临时表遮蔽立即重绑定。
+4. **DDL 原子发布**。托管模式用同一个 Ledger 事务校验名称占用、预期对象身份和表版本，原子发布 SQL 目录及 Cellar 状态。独立模式按前述 Registry、表日志及跨表 2PC 协议发布。
 
 ## 10. 协议不变量（I1–I16）与模型检验 / 故障注入验收
 

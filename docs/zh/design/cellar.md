@@ -8,6 +8,18 @@
 
 ## 1. Cellar 模块边界、统一存储路径与终态键直写
 
+<a id="catalog-contract"></a>
+### 多级目录、表句柄与快照
+
+M2.1c 在 [catalog.rs](../../../crates/brew-cellar/src/catalog.rs) 定义可动态分发的异步 `CellarCatalog`。测试使用私有内存适配器。真实持久化与崩溃恢复分别由后续托管和独立实现验收。
+
+- **分段身份**。`NamespaceIdent` 是非空名称段序列。`["a.b"]` 与 `["a", "b"]` 不同。根枚举使用 `None`，每次只返回直接子级。`TableIdent` 另存表名。SQL 解析、大小写和托管层级限制归 BrewDB。首版仅允许重命名或删除空命名空间。
+- **表句柄**。[Table](../../../crates/brew-cellar/src/table.rs) 保存打开时的名称、稳定 `TableId` 和共享 Catalog。创建和打开先解析身份，后续按 ID 访问。改名不会使句柄转向其他表。同名重建必须分配新 ID，按名删除和改名须同时匹配预期 ID。
+- **版本**。[Snapshot](../../../crates/brew-cellar/src/snapshot.rs) 固定一份 `Arc<TableState>`。最新读取按 Catalog 一致性策略选取版本，指定提交号只能返回该版本。不可用时返回错误。读取旧版本不能从当前时间重新开始计算保留期，后端须证明原文件仍受保护。克隆共享本地 Pin，最后一个引用释放时解除。远端 GC 仍由保留期约束。
+- **事务读取**。`SnapshotSet` 按表固定一次，禁止覆盖第一次选择的版本。各表独立选取快照，共用一个单调时钟域。Linux 默认使用 `CLOCK_BOOTTIME`，其他平台须通过 `Snapshot::with_clock` 注入休眠时仍前进的共享时钟。同一次启动的计时值不能持久化后跨重启复用。缓存最早截止时间，读新 Morsel 前可常数时间检查。详见第 4 节。
+- **提交**。`commit_many` 要求非空、每表一次、同一尝试 ID。用每张表的下一提交号校验版本，在同一决议中发布所有变更，按输入顺序返回快照。单表提交复用这一入口。已确认冲突不得部分生效。应答丢失时保留原尝试 ID，使用 `resolve` 获取 `Committed` 或 `Aborted`，`None` 表示尚未确定。相同尝试 ID 不能绑定另一组变更。跨表原子写不提供跨表快照隔离。
+- **文件号段**。`reserve_file_seq` 按表独立确认分配，不改变提交号和行序列。禁止根据历史快照回退分配上界。
+
 ### 1.1 Crate 职责与 Catalog 边界
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
@@ -17,7 +29,7 @@
 
 ### Catalog 与表引擎
 
-`brew-cellar` 自包含表格式、Action、`TableState`、快照、读写、主键索引与维护。内部 `catalog` 模块定义 `CellarCatalog`，其 `object_native` 子模块实现 `ObjectNativeCatalog`，包含 Registry、Head Log、Lease、Checkpoint 和跨表 2PC。它们随 Cellar 交付，不拆分额外的日志或原生 Catalog crate。
+`brew-cellar` 自包含表格式、Action、`TableState`、快照、读写、主键索引与维护。内部 `catalog` 模块定义 `CellarCatalog`，后续 `object_native` 子模块将实现 `ObjectNativeCatalog`，包含 Registry、Head Log、Lease、Checkpoint 和跨表 2PC。它们随 Cellar 交付，不拆分额外的日志或原生 Catalog crate。
 
 BrewDB 从外部注入 `BrewCatalog`。表读写及维护只消费已确认读视图、版本和提交结果。GC 以选定 Catalog 的可达集为准。托管模式不扫描独立模式的日志目录。两种模式的元数据归属及失败恢复见 [Catalog 契约](ledger-txn.md)。
 

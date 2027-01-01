@@ -142,6 +142,7 @@ dependencies = [
  "brew-txn",
  "brew-vector",
  "brew-vortex",
+ "libc",
 ]
 
 [[package]]

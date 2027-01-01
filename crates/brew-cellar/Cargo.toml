@@ -18,3 +18,6 @@ brew-runtime.workspace = true
 brew-txn.workspace = true
 brew-vector.workspace = true
 brew-vortex.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

@@ -311,8 +311,8 @@ flowchart LR
 - **M2.1b-1 · 文件清单与号段**。实现 [ManifestRoot](design/cellar.md#manifest-root) 的内联文件、按分区聚簇的共享不可变叶与根上的条目失效位图。验证离散删除、重排、旧快照与分区过滤。实现表内非零 `FileSeq` 的路径推导和已确认号段并发分配，模拟冲突、确认丢失、重启弃号与耗尽。运行 `cargo test -p brew-cellar`。
 - **M2.1b-2 · 状态与回放**。在 [commit.rs](../../crates/brew-cellar/src/commit.rs) 定义 `Action` 和 `Commit`，在 [table_state.rs](../../crates/brew-cellar/src/table_state.rs) 实现[不可变表状态与逻辑检查点](design/cellar.md#table-state)。提交号逐次加一，维护保留数据序列范围。写入特性检查与历史回放分离。
   - 运行 `cargo test --locked -p brew-cellar --test table_state`。用 10 万次变更对照参考模型，核对完整回放与检查点加后缀，覆盖旧版本隔离、跨 Schema 读取、批内失败、编号异常和按组替换。此处验证文件身份和元数据。PK SST 落地后在 M2.5 验证清单整理不改写索引。
-- **M2.1c · 目录与快照**。定义 [CellarCatalog](design/ledger-txn.md) 的命名空间与表操作、按版本加载 `Snapshot`、条件提交与决议查询。接口不暴露后端路径或 ETag。
-  - Catalog 提供按表条件预留号段的接口。已分配上界独立于快照，禁止通过回放、回滚或接管降低上界。
+- **M2.1c · 目录与快照**。定义 [CellarCatalog、Table、Snapshot 和 SnapshotSet](design/cellar.md#catalog-contract)。保留多级名称段，按稳定表 ID 加载当前或指定版本，按表预留文件号段。单表与多表提交共用条件发布和尝试决议，接口不暴露后端路径或 ETag。
+  - 运行 `cargo test --locked -p brew-cellar --test catalog` 和 `cargo test --locked -p brew-cellar --lib snapshot`。验证层级枚举、改名与同名重建、历史版本、冲突与应答丢失、多表原子性、Pin 生命周期和过期边界。测试适配器验证接口行为，M2.3 与 ON.5 复验真实持久化。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。
 
 #### `M2.2` · Catalog 逻辑模型与 BrewCatalog 持久化映射

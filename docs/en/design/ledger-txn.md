@@ -34,6 +34,8 @@ In standalone mode, both data files and metadata reside together in the target `
 
 `brew-cellar` defines `CellarCatalog` for namespace and table creation, listing, loading, rename and removal, versioned views, expected-version checks, committing changes and resolving uncertain writes. Clients submit logical changes without ETags or Head paths. Both implementations share Action semantics, deterministic replay, conflict rules and snapshot visibility. Cross-table writes are atomic. Cross-table snapshot isolation is outside the guarantee.
 
+The M2.1c [CellarCatalog contract](cellar.md#catalog-contract) provides one decision for a group of table commits within one catalog. Resolve names at open and use stable IDs thereafter. The Catalog must retain history to load specific commits. A table commit number cannot be converted to a Ledger Revision.
+
 ### 1.3 Managed commits and recovery
 
 1. Write immutable files and confirm readability. Submit stable table IDs, expected versions, attempt ID, Actions and new file references.
@@ -480,12 +482,12 @@ Background compaction, bake, and cold promotion lease deterministic file sets (w
 
 ## 9. `brew-catalog` namespaces, dependencies, and atomic DDL
 
-`brew-catalog` preserves DuckDB-style namespaces and stable object identities, persisted uniformly through Cellar's `catalog/` Name Registry Head Log and per-table Head Logs:
+In managed mode, `brew-catalog` persists SQL names, identities, dependencies and associated Cellar metadata together in Ledger. The standalone registry owns its own directory only.
 
-1. **`CatalogSet` groups and stable `UUIDv7` IDs:** Six mutually isolated namespace groups per schema (tables/views, scalar/aggregate/window functions, table functions, indexes, sequences, types). Dropping and recreating any object by name mints a fresh `UUIDv7` (and a fresh table folder `tables/<slug>-<uuidv7>/`), preventing stale dependencies from rebinding by name.
+1. **`CatalogSet` groups and stable `UUIDv7` IDs:** Six mutually isolated namespace groups per schema (tables/views, scalar/aggregate/window functions, table functions, indexes, sequences, types). Dropping and recreating any object by name mints a fresh `UUIDv7`, preventing stale dependencies from rebinding by name.
 2. **Three-level resolution and `search_path`:** Unqualified names check session `temp` → `search_path` → current DB default schema → `system` views (unqualified `CREATE TABLE` always targets `search_path[0]`). Two-part `x.orders` enforces strict ambiguity checking (if `x` matches both an attached DB and a schema, immediately fail with `ErrorKind::Binding` requiring a 3-part name). Three-part names bypass `temp` and `search_path`.
-3. **Dependencies and prepared-statement invalidation (`ResolutionFingerprint`):** Reverse dependencies persist via `catalog/` Head Log actions so destructive DDL validates or cascades atomically. Before executing a cached prepared statement, the session checks both bound `(TableId, schema_version)` and the resolution fingerprint of every 1-part/2-part reference, rebinding immediately upon `search_path` changes or temporary-table shadowing.
-4. **Atomic DDL publication:** SQL DDL coordinates with `brew-cellar` through the database transaction—`CREATE TABLE` initializes the table folder/Head Log first and conditionally registers it in `catalog/` (guarded on name unoccupied); single-table `ALTER TABLE` (such as metadata-only schema evolution) stays consistent across the table Head Log and catalog state; multi-table DDL uses 2PC.
+3. **Dependencies and prepared-statement invalidation (`ResolutionFingerprint`):** Reverse dependencies persist in Ledger so destructive DDL validates or cascades atomically. Before executing a cached prepared statement, the session checks both bound `(TableId, schema_version)` and the resolution fingerprint of every 1-part/2-part reference, rebinding immediately upon `search_path` changes or temporary-table shadowing.
+4. **Atomic DDL.** Managed publication checks name availability, expected object identities and table versions in one Ledger transaction that publishes both SQL catalog and Cellar changes. Standalone publication uses the registry, table logs and cross-table 2PC described above.
 
 ## 10. Protocol invariants (I1–I16) and model-checking / fault-injection verification
 
