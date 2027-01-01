@@ -271,7 +271,7 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 
 1. **会话一致性视图捕获、`commit` Pin 与读截止时间 `T`**：
    - 读路径按会话一致性策略捕获每张表已确认的 Head 版本 `(TableId, CommitNumber)`：写节点服务本地最新提交/缓冲态，只读副本通过条件 GET（`If-None-Match`，未变 304 零 body）满足视图滞后 `S`（默认 `1 s`）；**严格线性读与所有写语句的读路径强制采用 `S = 0`**；Head 确认严格受 `G = 10 s`（`HEAD_CONFIRM_DEADLINE`）约束，自发出 GET 时刻起算，超时返回 `ErrorKind::Timeout`；
-   - 固定快照时在 Cellar 登记 RAII **`CommitPinGuard`**（`ReadView` 对每张表强制 **`pin_once`** 防止自连接与事务内重复扫描静默覆盖快照），一方面驱动本地 `BufferManager` 缓存中退役块的提前安全释放（无需等待物理删除 `T`），另一方面校验 `T > max(S, G)` 并以 `checked_add` 预计算该视图的绝对保留截止时刻 `deadline = confirm_start + T - max(S, G)`（`T = 1 h`），缓存多表 `earliest_deadline` 供每 Morsel O(1) 核验；
+   - 固定快照时在 Cellar 登记 RAII **`CommitPinGuard`**（事务对每张表强制 **`pin_once`** 防止自连接与事务内重复扫描静默覆盖快照），一方面驱动本地 `BufferManager` 缓存中退役块的提前安全释放（无需等待物理删除 `T`），另一方面校验 `T > max(S, G)` 并以 `checked_add` 预计算该视图的绝对保留截止时刻 `deadline = confirm_start + T - max(S, G)`（`T = 1 h`），缓存多表 `earliest_deadline` 供每 Morsel O(1) 核验；
    - **严格超时与缺失对象语义（不变量 I4、I7）**：扫描每领取新 Morsel 或发起新对象读前核对截止时间，一旦 `now >= deadline` 立即中止并返回类型化错误 **`ErrorKind::QueryExpired`**；任何已提交 `TableState` 引用的 `.vortex`、Deletion Vector、主键 SST 或 Blob 缺失或校验失败（含 ETag `If-Match` 不匹配或 BLAKE3/CRC32C 损坏）必须立即返回 **`ErrorKind::DataFileMissing` / `ErrorKind::DataFileUnreadable` / `ErrorKind::Corruption`**，**绝不静默跳过或返回不完整结果**。
 2. **统一三源快照合并扫描**：
    同一 `(TableId, CommitNumber)` 视图下的 `PhysicalTableScan` 无缝融合三类物理来源并保持严格一致的 `seq` 可见性（文件/Part 级先以 `RangeVisibility::{AllVisible, NoneVisible, Mixed}` 快速分类跳过无需逐行检查的区间）：

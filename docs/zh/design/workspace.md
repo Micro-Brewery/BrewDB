@@ -54,7 +54,7 @@
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：独立模式构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`TableReadView`/`ReadView`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、Protobuf Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-txn`, `brew-vortex` |
+| 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：独立模式构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`Snapshot`/`GenerationId`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、Protobuf Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-txn`, `brew-vortex` |
 | 9 | `brew-catalog` | `lib` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 保留 `CatalogSet`、版本化 `TableDefinition` / `TableSchema`、稳定 UUIDv7、搜索路径与函数签名。 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · 表达式、函数、解析、优化、执行与文件格式互操作
@@ -193,7 +193,7 @@ Layer 0
 | `CachedBlockPin`（仅暴露 `as_bytes(&self) -> &[u8]`）、`OpenPurpose` / `CachePolicy`、`BlockId`、`MemoryManagerConfig` | `brew-runtime` | 运行时缓存、I/O 路由与内存水位统一归口，消除 `CellarManaged` 反向命名；由共同下游 `brew-vortex` / `brew-cellar` 将 `CachedBlockPin` 桥接进 `Buffer::Pinned` |
 | `LeaseGeneration`、`CommitNumber::format_20_digits()` | `brew-cellar` | 仅 Head Log 对象路径与租约 Fencing 消费 |
 | `ViewLag`（规范化 `Duration::ZERO == Linearizable`）、`DEFAULT_VIEW_LAG` | `brew-txn` | 事务读鲜度边界 `S`，供 `brew-txn` / `brew-cellar` / `brew-planner` / `brew-exec` / `brew-engine` 无环共享 |
-| `TableReadView`、`ReadView`、`Visibility`、`DeleteKind`、`WriteId`、`FileSeq`、表文件精确统计（DV 感知 `exact`） | `brew-cellar` | Cellar `S`/`G`/`T` 保留窗、RAII `CommitPinGuard`、64-bit 位图可见性核与多 DV 裁剪均属 Cellar 协议 |
+| `Snapshot`、`GenerationId`、`Visibility`、`DeleteKind`、`WriteId`、`FileSeq`、表文件精确统计（DV 感知 `exact`） | `brew-cellar` | Cellar `S`/`G`/`T` 保留窗、RAII `CommitPinGuard`、64-bit 位图可见性核与多 DV 裁剪均属 Cellar 协议 |
 | `FileFormat`、`FileSource`、外部物理文件统计（`ExternalFileStats`） | `brew-formats` | 外部格式清单与外部源描述符归属格式层；Vortex 物理统计（`VortexFileStats`）归 `brew-vortex` |
 
 ### 4.5 共享指标
