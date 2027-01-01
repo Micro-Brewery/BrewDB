@@ -70,7 +70,7 @@ async fn stage(
 #[test]
 fn restart_resolves_lost_replies_without_republishing() -> Result {
     const CHILD: &str = "BREW_SLATE_LEDGER_WRITER";
-    const DONE: i32 = 42;
+
     let table = key(b"table");
     let seed = [(table.clone(), put(None, 1)), (managed(), put(None, 2))];
     let conflict = [
@@ -86,14 +86,17 @@ fn restart_resolves_lost_replies_without_republishing() -> Result {
                 stage(&db, 2, conflict).await?.commit().await?,
                 Decision::Conflict
             );
-            // Neither reply reaches the parent. Skip close and all destructors.
-            process::exit(DONE);
+            // Signal readiness without returning either decision. Hold the lock
+            // until killed, or stop if the parent disappears.
+            fs::write("ready", [])?;
+            std::io::Read::read_exact(&mut std::io::stdin(), &mut [0])?;
+            Err("unexpected release".into())
         });
     }
 
     let dir = env::temp_dir().join(format!("brew-ledger-restart-{}", process::id()));
     fs::create_dir(&dir)?;
-    let status = Command::new(env::current_exe()?)
+    let mut child = Command::new(env::current_exe()?)
         .args([
             "--exact",
             "restart_resolves_lost_replies_without_republishing",
@@ -101,8 +104,34 @@ fn restart_resolves_lost_replies_without_republishing() -> Result {
         ])
         .current_dir(&dir)
         .env(CHILD, "1")
-        .status()?;
-    assert_eq!(status.code(), Some(DONE));
+        .stdin(process::Stdio::piped())
+        .spawn()?;
+    let exclusive = run(async {
+        while !dir.join("ready").try_exists()? {
+            if let Some(status) = child.try_wait()? {
+                return Err(format!("writer terminated before acquiring lock: {status}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let contender = Arc::new(LocalFileSystem::at(&dir).await?);
+        assert!(
+            SlateLedger::open(contender.clone(), "ledger")
+                .await
+                .is_err()
+        );
+        assert!(SlateLedger::takeover(contender, "ledger").await.is_err());
+        Ok(())
+    });
+    child.kill()?;
+    let status = child.wait()?;
+    exclusive?;
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(9)
+    );
+    #[cfg(not(unix))]
+    assert!(!status.success());
     let result = run(async {
         let local = Arc::new(LocalFileSystem::at(&dir).await?);
         let db = SlateLedger::open(local.clone(), "ledger").await?;
@@ -423,6 +452,128 @@ fn invalid_identity_or_missing_manifest_cannot_reinitialize_a_ledger() -> Result
         *mismatched.last_mut().unwrap() ^= 1;
         fs.overwrite("a/IDENTITY", &mismatched).await?;
         assert!(SlateLedger::open(fs, "a").await.is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
+    run(async {
+        let fs = Arc::new(MemoryFileSystem::new().await?);
+        let first = SlateLedger::create(fs.clone(), "ledger").await?;
+        assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
+        // A failed ordinary open must leave the current writer operational.
+        let rev = committed(
+            stage(&first, 1, [(managed(), put(None, 1))])
+                .await?
+                .commit()
+                .await?,
+        );
+        let stale = stage(&first, 2, [(managed(), put(Some(rev), 2))]).await?;
+        let snapshot = first.snapshot().await?;
+        let second = SlateLedger::takeover(fs.clone(), "ledger").await?;
+        assert_eq!(second.revision().await?, Some(rev));
+        assert!(first.get(&managed()).await.is_err());
+        assert!(first.revision().await.is_err());
+        assert!(first.decision(AttemptId::from_u128(1)).await.is_err());
+        assert!(first.begin(AttemptId::from_u128(3)).await.is_err());
+        assert!(first.snapshot().await.is_err());
+        assert!(snapshot.get(&managed()).await.is_err());
+        assert!(stale.get(&managed()).await.is_err());
+        assert!(stale.commit().await.is_err());
+        let _ = first.close().await;
+        assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
+        let next = committed(
+            stage(&second, 4, [(managed(), put(Some(rev), 4))])
+                .await?
+                .commit()
+                .await?,
+        );
+        assert!(next > rev);
+        second.close().await?;
+        let third = SlateLedger::open(fs, "ledger").await?;
+        assert_eq!(third.decision(AttemptId::from_u128(2)).await?, None);
+        assert_eq!(
+            third.get(&managed()).await?,
+            Some(Record {
+                revision: Some(next),
+                value: vec![4]
+            })
+        );
+        third.close().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn competing_opens_have_one_winner_and_abandonment_requires_takeover() -> Result {
+    run(async {
+        let fs = Arc::new(MemoryFileSystem::new().await?);
+        SlateLedger::create(fs.clone(), "ledger")
+            .await?
+            .close()
+            .await?;
+        let (a, b) = futures_util::future::join(
+            SlateLedger::open(fs.clone(), "ledger"),
+            SlateLedger::open(fs.clone(), "ledger"),
+        )
+        .await;
+        let winner = match (a, b) {
+            (Ok(db), Err(_)) | (Err(_), Ok(db)) => db,
+            results => panic!("expected one successful open: {results:?}"),
+        };
+        let rev = committed(
+            stage(&winner, 1, [(managed(), put(None, 1))])
+                .await?
+                .commit()
+                .await?,
+        );
+        drop(winner);
+        assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
+        let recovered = SlateLedger::takeover(fs, "ledger").await?;
+        assert_eq!(recovered.revision().await?, Some(rev));
+        recovered.close().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn legacy_prefix_needs_explicit_takeover_and_corruption_fails_closed() -> Result {
+    use brew_filesystem::FileSystem;
+    run(async {
+        let fs = Arc::new(MemoryFileSystem::new().await?);
+        let db = SlateLedger::create(fs.clone(), "ledger").await?;
+        let revision = committed(
+            stage(&db, 1, [(managed(), put(None, 1))])
+                .await?
+                .commit()
+                .await?,
+        );
+        db.close().await?;
+        // A pre-fencing Ledger has IDENTITY and db/ but no OWNER.
+        let owner = "ledger/OWNER";
+        fs.delete(owner).await?;
+        assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
+        assert_eq!(
+            fs.get(owner).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let migrated = SlateLedger::takeover(fs.clone(), "ledger").await?;
+        assert_eq!(migrated.revision().await?, Some(revision));
+        assert_eq!(migrated.get(&managed()).await?.unwrap().value, [1]);
+        migrated.close().await?;
+        SlateLedger::open(fs.clone(), "ledger")
+            .await?
+            .close()
+            .await?;
+
+        let damaged = b"truncated";
+        let version = fs.overwrite(owner, damaged).await?;
+        assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
+        assert!(SlateLedger::takeover(fs.clone(), "ledger").await.is_err());
+        let unchanged = fs.get(owner).await?;
+        assert_eq!(unchanged.bytes, damaged);
+        assert_eq!(unchanged.meta.version, version);
         Ok(())
     })
 }

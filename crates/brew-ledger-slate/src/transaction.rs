@@ -61,7 +61,7 @@ impl Transaction {
         if let Some(after) = &o.after {
             codec::check_len(o.namespace, after)?;
         }
-        self.inner.check()?;
+        self.inner.verify().await?;
         if self.attempt.is_some() {
             self.reads()?.prefixes.insert(Key {
                 namespace: o.namespace,
@@ -170,7 +170,7 @@ impl Transaction {
             ));
         }
         let shared = inner.publication.read().await;
-        inner.check()?;
+        inner.verify().await?;
         if let Some(row) = txn.get_key_value(&attempt).await.map_err(io)? {
             return codec::outcome(row, Some(&intent));
         }
@@ -231,6 +231,7 @@ impl Transaction {
         }
         // A racing attempt won. Wait for admitted publishers before using its decision.
         drop(shared);
+        inner.verify().await?;
         let snapshot = {
             let _exclusive = inner.publication.write().await;
             inner.check()?;
@@ -277,7 +278,7 @@ impl Inner {
 impl LedgerRead for Transaction {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
         Box::pin(async move {
-            self.inner.check()?;
+            self.inner.verify().await?;
             codec::validate(key)?;
             if self.attempt.is_some() {
                 self.reads()?.keys.insert(key.clone());

@@ -281,7 +281,9 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M1.2b** Use conditional `Put` with revision checks and pin current snapshots from page one. Verify read-your-writes, conditions, skew, phantoms, rollback and retries.
 - **M1.2c-1** Raise the MSRV to Rust 1.91 and unify on `object_store` 0.14.2. Use SlateDB 0.19.0 with default features disabled only in `brew-ledger-slate` integration tests. Verify local transactions, durable acknowledgement and reopening.
 - **M1.2c-2** Implement `SlateLedger` and a private `SlateFileSystem` in `brew-ledger-slate` over BrewDB’s `FileSystem`. Review production dependencies separately.
-- **M1.2c-3** Complete filesystem capabilities required by actual calls and verify conditional writes, recovery, writer fencing and performance on local directories and object storage.
+- **M1.2c-3a** Reject a second writer by default. Test local prefix exclusion, explicit object store takeover, stale views, stalled writes, lost replies and SIGKILL recovery.
+- **M1.2c-3b** Verify native GC boundaries, compaction, resumed writers and decision retention.
+- **M1.2c-3c** Register metrics and measure latency, throughput, recovery and request amplification on local and object storage.
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
 - **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
