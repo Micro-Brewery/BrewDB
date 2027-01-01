@@ -151,6 +151,15 @@ M2.1a implements [table definitions](../../../crates/brew-cellar/src/table_metad
 - `DataFile` identifies a file by table-local `FileSeq` and its physical generation by `GenerationId`. Multiple appends and small-file merges may share a generation. Partition values follow field order. The write path will define their encoding.
 - In subsequent slices `TableState` shares an `Arc<TableMetadata>` and tracks the commit, sequence high-water mark and file set. A query's `Snapshot` pins one `Arc<TableState>` identified by `(TableId, CommitNumber)`. It can include the current generation and protected file groups. The transaction coordinates pins across tables.
 
+<a id="persistent-btree"></a>
+### Cellar's private persistent B+ tree
+
+M2.1b-1 implements `PersistentBTree<K, V>` privately in [btree.rs](../../../crates/brew-cellar/src/btree.rs). Persistence here means that multiple in-memory versions can coexist. The selected catalog handles durable recovery.
+
+- Cloning shares the root. Updates take exclusive access to one version and copy shared nodes along the modified path. Splits, borrowing and merges affect only the involved nodes. Older versions remain readable. Each node holds up to 32 entries and each non-root node holds at least 16. The planned file map will share metadata through `Arc<DataFile>`.
+- Traversal and ranges follow key order. A diff skips subtrees with identical node pointers, compares remaining entries by key and reports additions, removals and changes in ascending order. Tree shape can differ after splits or merges without changing the logical result.
+- The [benchmark](../../perf/7-persistent-btree.md) uses `imbl` in an isolated program. M2.1b-1 compiles the module in crate unit tests and the standalone benchmark. M2.1b-2 will remove the module's test condition when integrating the tree into `DataFiles` and `TableState`.
+
 ### 3.1 `State = Checkpoint + Listed Batches + Window`
 
 Every table maintains one authoritative in-memory **`TableState`**, uniquely defined as:
@@ -168,7 +177,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 To prevent Checkpoint size from scaling with total file count rather than delta size, Cellar splits the Checkpoint root into content-defined pages packed into a **single-object incremental Pack** (one `put_immutable` write per Checkpoint, avoiding per-page `sync_all` stalls on local directories):
 
 1. **Content-defined chunking:** The root expands into a deterministic sequence of Action items (table entry before files/index entries). A page boundary ends after an item with probability `item_bytes / 16 KiB` drawn deterministically from the item's **BLAKE3 hash**, so unchanged sequences cut identically and localized edits perturb only neighboring pages.
-2. **Persistent-tree incremental diff:** Using persistent-tree (`imbl`-style) structural diffing, the writer skips shared subtrees and re-encodes only changed items and their containing pages; a failed upload or replaced `floor` resets to full encoding.
+2. **Persistent-tree incremental diff:** Using structural diffs from Cellar's private B+ tree, the writer skips shared subtrees and re-encodes only changed items and their containing pages; a failed upload or replaced `floor` resets to full encoding.
 3. **Single-object Pack layout (`checkpoints/<commit>`):**
 
 ```text

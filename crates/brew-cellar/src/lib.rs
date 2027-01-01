@@ -2,6 +2,8 @@
 //!
 //! Independent of SQL parsing, planning, catalog, and heavy external format crates.
 
+#[cfg(test)]
+mod btree;
 mod data_file;
 mod table_metadata;
 

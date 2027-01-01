@@ -306,9 +306,10 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 #### `M2.1` · Cellar metadata model and catalog contract
 
-- Requires `M1.4`. Implement three steps in `brew-cellar`.
+- Requires `M1.4`. Implement the following steps in `brew-cellar`.
 - **M2.1a · Table and file metadata**. Implement [TableMetadata and DataFile](design/cellar.md#cellar-metadata). Validate format and feature requirements, stable column identity, primary keys, TTL, historical partition and sort references, and file generations. Run `cargo test -p brew-cellar`.
-- **M2.1b · State and replay**. Implement `TableState`, Actions, Records, deterministic `apply(state, record)` and logical checkpoints. Keep new writer checks off historical replay (I8). Separate `CommitNumber` from `SequenceNumber`. Maintenance allocates no new data sequences (I9).
+- **M2.1b-1 · Version sharing**. Implement a [private persistent B+ tree](design/cellar.md#persistent-btree) in `brew-cellar`. Cover node-level copy-on-write, ordered ranges and version diffs that skip shared subtrees. Compare against `BTreeMap` for correctness and [benchmark](../perf/7-persistent-btree.md) against `imbl::OrdMap` in an isolated program. Run `cargo test -p brew-cellar --lib btree`.
+- **M2.1b-2 · State and replay**. Integrate the tree into `DataFiles` and implement `TableState`, Actions, Records, deterministic `apply(state, record)` and logical checkpoints. Keep new writer checks off historical replay (I8). Separate `CommitNumber` from `SequenceNumber`. Maintenance allocates no new data sequences (I9).
 - **M2.1c · Catalog and snapshots**. Define [CellarCatalog](design/ledger-txn.md) namespace and table operations, versioned `Snapshot` loads, conditional publication and decision lookup. Keep backend paths and ETags private.
 - **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Ledger and SQL Catalog.
 

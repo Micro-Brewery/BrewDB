@@ -151,6 +151,15 @@ M2.1a 实现 [表定义](../../../crates/brew-cellar/src/table_metadata.rs) 与 
 - `DataFile` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
 - 后续 `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。
 
+<a id="persistent-btree"></a>
+### Cellar 内部的持久化 B+Tree
+
+M2.1b-1 在 [btree.rs](../../../crates/brew-cellar/src/btree.rs) 实现私有 `PersistentBTree<K, V>`。这里的持久化指内存中的多个版本可以同时存在。崩溃恢复仍由所选 Catalog 的持久化协议负责。
+
+- 克隆只共享根节点。写入需要独占当前版本的可变引用，沿修改路径对共享节点执行写时复制。分裂、借位与合并只影响相关节点，旧版本仍可读取。节点容量为 32，非根节点至少保留 16 项。后续用 `Arc<DataFile>` 共享文件元数据。
+- 按键顺序遍历和定位范围。比较两个版本时，跳过指向同一节点的子树。其余条目按键比较，按升序报告新增、删除和修改。分裂或合并导致树形不一致时，结果只取决于键值内容。
+- [性能对照](../../perf/7-persistent-btree.md) 使用独立程序引入 `imbl`。M2.1b-2 再把树接入 `DataFiles` 与 `TableState`。本阶段只在 crate 单元测试及独立对照程序中编译，接入时移除模块上的测试条件。
+
 ### 3.1 `State = Checkpoint + Listed Batches + Window`
 
 每张表在内存中维护唯一权威的 **`TableState`**，其构造公式恒为：
@@ -168,7 +177,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 为避免每次 Checkpoint 重写整表元数据（随文件数线性膨胀），Cellar 将 Checkpoint Root 切分为内容定义页并打包成**单对象增量 Pack**（每次 Checkpoint 仅 1 次 `put_immutable` 写，不放大本地目录 `sync_all` 次数）：
 
 1. **内容切分（Content-Defined Chunking）**：将 Root 展开为确定顺序的 Action Item 序列（先表定义后文件/索引条目）；每个 Item 后以概率 `item_bytes / 16 KiB`（由该 Item 的 **BLAKE3 哈希**确定性抽取）切页，使相同子序列稳定落入相同页边界，局部变更仅扰动邻近少数页。
-2. **持久化树增量编码**：写者基于持久化树（`imbl` 风格）做增量 diff，跳过未变子树，仅重编码发生变更的 Item 及其所在页；若上次上传失败或 `floor` 被替换则回退全量重编码。
+2. **持久化树增量编码**：写者基于Cellar 私有持久化 B+Tree做增量 diff，跳过未变子树，仅重编码发生变更的 Item 及其所在页；若上次上传失败或 `floor` 被替换则回退全量重编码。
 3. **单对象 Pack 物理格式（`checkpoints/<commit>`）**：
 
 ```text

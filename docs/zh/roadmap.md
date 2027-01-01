@@ -306,9 +306,10 @@ flowchart LR
 
 #### `M2.1` · Cellar 元数据模型与 Catalog 契约
 
-- **前置依赖**为 `M1.4`。在 `brew-cellar` 内分三步完成。
+- **前置依赖**为 `M1.4`。在 `brew-cellar` 内分步完成。
 - **M2.1a · 表定义与文件元数据**。实现 [TableMetadata 与 DataFile](design/cellar.md#cellar-metadata)。验证格式与读写特性、稳定列身份、主键、TTL、分区和排序规则的历史引用及文件代际。运行 `cargo test -p brew-cellar`。
-- **M2.1b · 状态与回放**。实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
+- **M2.1b-1 · 版本共享**。在 `brew-cellar` 内实现[私有持久化 B+Tree](design/cellar.md#persistent-btree)，覆盖节点级写时复制、有序范围查询、跨版本差异和共享子树跳过。用 `BTreeMap` 做差分测试，在独立程序中与 `imbl::OrdMap` 做[性能对照](../perf/7-persistent-btree.md)。运行 `cargo test -p brew-cellar --lib btree`。
+- **M2.1b-2 · 状态与回放**。将树接入 `DataFiles`，实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
 - **M2.1c · 目录与快照**。定义 [CellarCatalog](design/ledger-txn.md) 的命名空间与表操作、按版本加载 `Snapshot`、条件提交与决议查询。接口不暴露后端路径或 ETag。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。
 
