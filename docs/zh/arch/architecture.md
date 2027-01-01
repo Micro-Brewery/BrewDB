@@ -52,7 +52,7 @@ DatabaseManager 从 BrewDB Ledger 恢复数据库注册信息，按需打开数�
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
-| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
+| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `state.apply(&commit)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
 | Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
@@ -395,7 +395,7 @@ Cellar 与 `brew-ledger` 制定各自的维护策略。Runtime 统一调度维�
 
 ### Head Log 状态机与表快照
 
-每张表拥有独立目录 `cellar/v1/tables/<slug>-<uuidv7>/` 与独立 Head Log，无全库单一 Head 或 Database Manifest。表内存状态由确定性函数 `apply(state, record)` 折叠检查点、已列批对象 `wal/` 与 `head.window` 得到。单表变更经 1 次 Head CAS 原子发布；跨表事务经 `transactions/<id>/{intent,decision}` 2PC 保证写侧原子性（不提供跨表原子快照隔离）。
+每张表拥有独立目录 `cellar/v1/tables/<slug>-<uuidv7>/` 与独立 Head Log，无全库单一 Head 或 Database Manifest。表内存状态由确定性函数 `state.apply(&commit)` 折叠检查点、已列批对象 `wal/` 与 `head.window` 得到。单表变更经 1 次 Head CAS 原子发布；跨表事务经 `transactions/<id>/{intent,decision}` 2PC 保证写侧原子性（不提供跨表原子快照隔离）。
 
 ```text
 <location>/cellar/v1/

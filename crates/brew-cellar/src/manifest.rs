@@ -61,6 +61,7 @@ impl Leaf {
         &mut self,
         added: &BTreeSet<FileSeq>,
         removed: &mut BTreeSet<FileSeq>,
+        on_remove: &mut impl FnMut(&DataFile),
     ) -> BrewResult<()> {
         if added.range(self.min..=self.max).next().is_none()
             && removed.range(self.min..=self.max).next().is_none()
@@ -75,6 +76,7 @@ impl Leaf {
                 if self.masked(i) {
                     return Err(BrewError::invalid_input("file already removed"));
                 }
+                on_remove(file);
                 let words = Arc::make_mut(&mut self.removed);
                 words.resize(self.files.len().div_ceil(64), 0);
                 words[i / 64] |= 1 << (i % 64);
@@ -149,6 +151,18 @@ impl ManifestRoot {
         added: Vec<DataFile>,
         removed: &[FileSeq],
     ) -> BrewResult<Self> {
+        self.apply_changes(metadata, added, removed, |_| {})
+    }
+
+    /// Accumulate input statistics during the existing removal pass. The
+    /// callback must only touch scratch state since validation can still fail.
+    pub(crate) fn apply_changes(
+        &self,
+        metadata: &TableMetadata,
+        added: Vec<DataFile>,
+        removed: &[FileSeq],
+        mut on_remove: impl FnMut(&DataFile),
+    ) -> BrewResult<Self> {
         if self.table_id != metadata.table_id() {
             return Err(BrewError::invalid_input(
                 "manifest belongs to another table",
@@ -169,9 +183,15 @@ impl ManifestRoot {
         if next.inline.iter().any(|file| ids.contains(&file.file_seq)) {
             return Err(BrewError::invalid_input("file number already in manifest"));
         }
-        next.inline.retain(|file| !pending.remove(&file.file_seq));
+        next.inline.retain(|file| {
+            let remove = pending.remove(&file.file_seq);
+            if remove {
+                on_remove(file);
+            }
+            !remove
+        });
         for leaf in &mut next.leaves {
-            leaf.apply(&ids, &mut pending)?;
+            leaf.apply(&ids, &mut pending, &mut on_remove)?;
         }
         if !pending.is_empty() {
             return Err(BrewError::invalid_input("unknown file removal"));
@@ -207,7 +227,7 @@ impl ManifestRoot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         Column, GenerationId, PartitionField, PartitionSpec, PartitionTransform, SortOrder,
@@ -216,7 +236,7 @@ mod tests {
     use brew_common::{ColumnId, Field, LogicalType, SequenceNumber};
     use std::num::NonZeroU64;
 
-    fn table() -> TableMetadata {
+    pub(crate) fn table() -> TableMetadata {
         let column = ColumnId::new(1);
         TableMetadata::try_new(TableMetadataParts {
             table_id: TableId::new_v7(),

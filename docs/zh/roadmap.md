@@ -185,7 +185,7 @@ flowchart LR
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `TransactionManager`、`Transaction`、`MetaTransaction`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
-| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
+| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
 | 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
@@ -309,8 +309,8 @@ flowchart LR
 - **前置依赖**为 `M1.4`。在 `brew-cellar` 内分步完成。
 - **M2.1a · 表定义与文件元数据**。实现 [TableMetadata 与 DataFile](design/cellar.md#cellar-metadata)。验证格式与读写特性、稳定列身份、主键、TTL、分区和排序规则的历史引用及文件代际。运行 `cargo test -p brew-cellar`。
 - **M2.1b-1 · 文件清单与号段**。实现 [ManifestRoot](design/cellar.md#manifest-root) 的内联文件、按分区聚簇的共享不可变叶与根上的条目失效位图。验证离散删除、重排、旧快照与分区过滤。实现表内非零 `FileSeq` 的路径推导和已确认号段并发分配，模拟冲突、确认丢失、重启弃号与耗尽。运行 `cargo test -p brew-cellar`。
-- **M2.1b-2 · 状态与回放**。将 `ManifestRoot` 接入表状态，实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
-  - 按 Action 重放文件变更，检查点保存完整根与不可变叶引用。验证清单整理保持存活集合、FileSeq 与 PK SST 不变。
+- **M2.1b-2 · 状态与回放**。在 [commit.rs](../../crates/brew-cellar/src/commit.rs) 定义 `Action` 和 `Commit`，在 [table_state.rs](../../crates/brew-cellar/src/table_state.rs) 实现[不可变表状态与逻辑检查点](design/cellar.md#table-state)。提交号逐次加一，维护保留数据序列范围。写入特性检查与历史回放分离。
+  - 运行 `cargo test --locked -p brew-cellar --test table_state`。用 10 万次变更对照参考模型，核对完整回放与检查点加后缀，覆盖旧版本隔离、跨 Schema 读取、批内失败、编号异常和按组替换。此处验证文件身份和元数据。PK SST 落地后在 M2.5 验证清单整理不改写索引。
 - **M2.1c · 目录与快照**。定义 [CellarCatalog](design/ledger-txn.md) 的命名空间与表操作、按版本加载 `Snapshot`、条件提交与决议查询。接口不暴露后端路径或 ETag。
   - Catalog 提供按表条件预留号段的接口。已分配上界独立于快照，禁止通过回放、回滚或接管降低上界。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。

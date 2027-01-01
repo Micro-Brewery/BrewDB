@@ -52,7 +52,7 @@ DatabaseManager loads database registrations from BrewDB Ledger and opens databa
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions, attached databases, and background maintenance (Head Log batch sealing/checkpointing, Mem-tier Seal/Checkpoint, Data/Index Compaction, TTL, and 3-part GC), managing the shared Worker Pool, memory and I/O budgets, and profiling events. |
 | `brew-filesystem` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. |
-| Cellar | In standalone mode builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC: defines Protobuf Actions and deterministic `apply(state, record)`, manifest checkpoints, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
+| Cellar | In standalone mode builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC: defines Protobuf Actions and deterministic `state.apply(&commit)`, manifest checkpoints, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
 | Catalog (SQL Catalog) | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. The first release allows cross-database reads and limits persistent writes to one attached database per transaction.
@@ -395,7 +395,7 @@ Cellar and `brew-ledger` define their own maintenance policies. The Runtime sche
 
 ### Head Log state machine and table snapshots
 
-Each table owns an independent directory `cellar/v1/tables/<slug>-<uuidv7>/` and its own Head Log, with no database-wide single Head or Database Manifest. In-memory table state is deterministically folded by `apply(state, record)` from the checkpoint, listed `wal/` batches, and `head.window`. Single-table commits publish atomically in 1 Head CAS; cross-table transactions use `transactions/<id>/{intent,decision}` 2PC for write-side atomicity without cross-table atomic snapshot isolation.
+Each table owns an independent directory `cellar/v1/tables/<slug>-<uuidv7>/` and its own Head Log, with no database-wide single Head or Database Manifest. In-memory table state is deterministically folded by `state.apply(&commit)` from the checkpoint, listed `wal/` batches, and `head.window`. Single-table commits publish atomically in 1 Head CAS; cross-table transactions use `transactions/<id>/{intent,decision}` 2PC for write-side atomicity without cross-table atomic snapshot isolation.
 
 ```text
 <location>/cellar/v1/

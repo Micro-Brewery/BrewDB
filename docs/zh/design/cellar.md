@@ -13,7 +13,7 @@
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | 自研 Vortex 列式文件编解码器与 Reader/Writer：Row Group / Part 物理布局、13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、同步 Footer 统计与 HLL/KMV Sketch、谓词/Runtime Filter 裁剪与延迟取列、到 `brew-vector` 压缩态直映；实现统一 `FileFormat` 契约 | **零重第三方格式依赖（严禁引入 `arrow`/`parquet`/`csv`）**、零 SQL/Catalog/事务/网络依赖；不感知 Head Log 或表状态 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `apply(state, record)`、清单根与共享叶、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `state.apply(&commit)`、清单根与共享叶、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
 
 ### Catalog 与表引擎
 
@@ -43,7 +43,7 @@ flowchart LR
     BLOB["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;<br/>Schema · 统计 · NDV HLL · 全局字典"]
     PKSST["data/&lt;table_id&gt;/index/pk/&lt;file_id&gt;.sst<br/>4 KiB 对齐全表主键 LSM-SST (primary_key_lsm_v1)"]
 
-    HEAD -->|"1 · GET head"| APPLY["确定性 apply(state, record)"]
+    HEAD -->|"1 · GET head"| APPLY["确定性 state.apply(&commit)"]
     HEAD -->|"2 · 并发 GET"| CKPT
     HEAD -->|"2 · 并发 GET"| WAL
     WAL -.->|"溢出引用"| REC
@@ -150,7 +150,7 @@ M2.1a 实现 [表定义](../../../crates/brew-cellar/src/table_metadata.rs) 与 
 - `TableMetadata::try_new` 校验一份完整的 `TableMetadataParts`。表内 Schema 版本号使用递增的 `u32`，与 SQL 命名空间的 `SchemaId` 分开。当前版本排在最后，主键列必须在各版本中存在且非空。类型演进先允许无损整数扩宽、`Float32` 到 `Float64` 及同类无损 Decimal 扩宽。时间和嵌套类型须保持一致。TTL 必须引用当前非空时间戳列，保留毫秒数必须为正。
 - `TableSchema` 给每个逻辑 `Field` 配上表内稳定的 `ColumnId`。表内 Schema、分区规则和排序规则各有独立的版本号。读取旧文件时，按文件记录的版本解析，切换默认规则只影响新写入。保留历史定义，清理策略留到能证明所有引用已释放时再制定。
 - `DataFile` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
-- 后续 `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。
+- `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。
 
 <a id="manifest-root"></a>
 ### 文件号段与清单根
@@ -163,17 +163,23 @@ M2.1b-1 落地 [文件标识与号段](../../../crates/brew-cellar/src/data_file
 - **清单**。`ManifestRoot` 借鉴 AMT 的两层结构。根可直接内联文件，也可引用按分区规则版本、分区值、文件号聚簇的不可变叶。各版本共享未变叶。根中的失效位图按原叶内位置屏蔽文件条目，行级 DV 仍按数据行或键生效。重聚簇只收集存活条目并重新确定位置，保留文件号、数据路径与主键 SST，旧根仍按原位图读取。
 - **当前接口**。`with_changes` 合并增删，`recluster` 重新聚簇。`files_for_partition` 按规则版本和分区编码做等值筛选，不对编码字节假设 SQL 顺序。根仅掌握当前文件集合，历史编号永不复用由分配协议保证。
 
-### 3.1 `State = Checkpoint + Listed Batches + Window`
+<a id="table-state"></a>
+### 3.1 单表提交与确定性回放
 
-每张表在内存中维护唯一权威的 **`TableState`**，其构造公式恒为：
+M2.1b-2 将 [Action 和 Commit](../../../crates/brew-cellar/src/commit.rs) 定义在同一个模块。`Action` 描述单项逻辑变更。`Commit` 将非空变更集合、表 ID、提交号、尝试 ID 和数据序列高水位绑定为一个原子单元。尝试 ID 由调用方提供，Catalog 负责消歧与去重。独立模式的日志 Record 还可携带租约和编码信息，托管模式直接使用 Ledger。
 
-```text
-TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. window_start-1) ++ Window(window_start .. n))
-```
+[TableState](../../../crates/brew-cellar/src/table_state.rs) 从已验证的表定义、初始代际和空清单开始，提交号与序列高水位均为零。每次 `state.apply(&commit)` 只接受同一张表的下一个提交号。它返回新状态，不执行 I/O。任一步失败都保留原状态。文件号预留上界由 Catalog 独立保存。
 
-- **唯一状态变更入口**：确定性纯函数 **`apply(state, record)`**（内置守卫校验）是写者提交后更新、副本轮询追赶与冷开崩溃恢复共用的唯一状态机，存储层零原地更新（I8）。
-- **校验分层原则**：新版本引入的更严格校验规则（如位置删除目标文件存活校验）放在 **Writer 构建记录期**执行，**绝不放在 `apply` 回放期**，确保旧日志与 Checkpoint 永不因软件升级无法打开。
-- **表级兼容性（I11）**。M2.1a 支持格式 1 的基础模型，尚未实现可选扩展。打开时拒绝未知格式和未知必需读特性。写入前还须调用 `validate_write()`，拒绝未知必需写特性。只读客户端保留仅写端需要的特性标记。后续回放拒绝未知 Action，仅允许显式兼容的历史空操作。
+| Action | 规则 |
+| --- | --- |
+| `SetMetadata` | 至多一次且排在首位。保留表身份、主键、历史 Schema、分区与排序定义。后续文件按新定义校验。单独修改定义不推进数据序列。 |
+| `AddFiles` | 新文件属于当前代际，行序列均高于旧水位，提交水位等于新增文件的最大序列。 |
+| `RemoveFiles` | 逻辑删除存活文件，推进数据水位。不能以同一编号重新添加。 |
+| `ReplaceFiles` | 每组独立替换存活输入，输出整体继承该组输入的最小和最大序列。允许多组，禁止混入逻辑增删。维护不推进水位（I9）。 |
+
+写者通过 `apply_for_write` 检查原定义和目标定义的必需写特性，得到待发布状态。只有 Catalog 确认提交后才可对读者发布。历史 `apply` 和 `replay` 仍检查结构及状态转换规则，保留未知的仅写特性。解码层须拒绝未知格式、必需读特性和无法解释的 Action（I11）。
+
+`checkpoint()` 返回同一提交号的 `TableState`，共享原定义和清单根。需要整理时显式调用 `recluster()`，仅重排存活文件的元数据。对合法历史，初始状态回放至 n 与在 k 处取逻辑检查点后回放 k+1 至 n 等价（I8）。按文件号比较元数据与存活集合，忽略叶边界、条目顺序与位图布局。独立模式的后缀来自已列批次和 Head 窗口。下节描述后续物理持久化协议。
 
 ### 3.2 清单检查点与恢复
 
@@ -181,7 +187,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 2. **发布**。独立写者固定已提交版本，将新增叶写入 `manifests/<uuidv7>`，复用该版本仍引用的旧叶。再写 `checkpoints/<commit>`，包含清单根、其他表状态和提交尝试凭证。根保存内联条目、叶引用、失效位图、分区摘要、长度和摘要校验值。最后以受租约保护的 Head CAS 发布 `floor` 和根摘要，保留之后的日志。失败候选不可见。离散删除可以只更新根位图。每次落盘仍需写根，重聚簇也会产生新叶。
 3. **恢复**。独立模式冷开前两轮读取恢复根和增量。按需读叶之前，必须先把日志中的增删与根的失效位图合并到同一版本的可见性判断中。裁剪只能跳过确定不匹配的叶，摘要缺失时保守读取。验证根与所读叶的身份、长度、校验值和位图边界。缺失、损坏或引用不一致即报错。GC 做可达性判定时要遍历所有相关叶。
 
-### 3.3 `TableState` 完整内容映射
+### 3.3 后续阶段的完整 `TableState` 目标模型
 
 | 状态集合 | 关键字段与 Action | 语义与约束 |
 | --- | --- | --- |
