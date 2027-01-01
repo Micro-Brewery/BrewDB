@@ -2,8 +2,6 @@
 //! can change in one transaction. Storage formats and table actions belong to
 //! their owners. See docs/en/design/ledger-txn.md §1.3.
 
-mod database;
-pub use database::{DatabaseEntry, DatabaseRegistry};
 mod memory;
 pub mod metrics;
 pub use memory::MemoryLedger;

@@ -23,7 +23,7 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> DatabaseRegistry (brew-ledger)
+    +--> DatabaseManager <---------> Database registrations (planned)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
@@ -40,13 +40,13 @@ Engine (one per service process)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager loads `DatabaseEntry` records from BrewDB Ledger and opens databases on demand. Cellar selects a managed or standalone catalog from the database properties. A transaction may read across databases and write persistently to one attached database.
+DatabaseManager loads database registrations from BrewDB Ledger and opens databases on demand. Cellar selects a managed or standalone catalog from the database properties. A transaction may read across databases and write persistently to one attached database.
 
 **Three-part names use `database.schema.table`.** For `sales.public.orders`, DatabaseManager opens or reuses `sales`, Cellar pins each table's confirmed `(table, commit)` view, and the SQL Catalog resolves `public.orders` in that view. Operators exchange batches directly with table storage.
 
 | Component | Responsibilities |
 | --- | --- |
-| BrewDB Ledger (`brew-ledger`) | Persists database registrations (`DatabaseEntry`) and indexes through `DatabaseRegistry`. Provides versioned key-value storage, atomic publication and recovery for system objects and managed tables. The embedded backend uses SlateDB. |
+| BrewDB Ledger (`brew-ledger`) | Provides versioned key-value storage, atomic publication and recovery for system objects and managed tables. The embedded backend uses SlateDB. |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Defines the generic per-database transaction protocol (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`) and session `TransactionContext`, enlists databases on demand, enforces the multi-database read / single-durable-write-database boundary, and coordinates commit and rollback. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
