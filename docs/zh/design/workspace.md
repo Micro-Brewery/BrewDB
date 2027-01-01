@@ -45,7 +45,7 @@
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 5 | `brew-ledger` | `lib` | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、快照、原子提交与恢复。业务模型、编码和索引由调用方管理。嵌入式后端为 SlateDB。 | `brew-common` |
+| 5 | `brew-ledger` | `lib` | BrewDB 级持久化元数据中心。通过 `DatabaseRegistry` 持久化数据库注册记录（`DatabaseEntry`）和索引，为系统对象与托管表提供版本化键值存储、原子提交和恢复。嵌入式后端为 SlateDB。 | `brew-common` |
 | 23 | `brew-ledger-slate` | `lib` | 持久化 Ledger 及私有文件系统适配器。 | `brew-common`, `brew-filesystem`, `brew-ledger` |
 | 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）、规范化读鲜度策略 `ViewLag`（`DEFAULT_VIEW_LAG`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | 自研 Vortex 编解码与 Reader/Writer：13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、列裁剪与延迟取列、谓词与 Runtime Filter 下推、物理文件统计（`VortexFileStats`）与可合并 HLL/KMV Sketch 同步生成、将 `brew-runtime::CachedBlockPin` 桥接至 `brew-vector::Buffer::Pinned` 并映射物理编码至核心压缩形态，零第三方重依赖 | `brew-common`, `brew-vector`, `brew-runtime` |
@@ -55,7 +55,7 @@
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
 | 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：独立模式构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`TableReadView`/`ReadView`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、Protobuf Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-txn`, `brew-vortex` |
-| 9 | `brew-catalog` | `lib` | 维护 `DatabaseEntry` 和数据库注册索引，负责统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 保留 `CatalogSet`、版本化 `TableDefinition` / `TableSchema`、稳定 UUIDv7、搜索路径与函数签名。 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
+| 9 | `brew-catalog` | `lib` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 保留 `CatalogSet`、版本化 `TableDefinition` / `TableSchema`、稳定 UUIDv7、搜索路径与函数签名。 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · 表达式、函数、解析、优化、执行与文件格式互操作
 

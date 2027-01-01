@@ -181,12 +181,12 @@ flowchart LR
 | 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`BlockId`/`CachedBlockPin`、`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`、`FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
-| 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 系统元数据、托管表版本与事务恢复，嵌入式后端采用 SlateDB |
+| 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 数据库注册（`DatabaseEntry`、`DatabaseRegistry`）、系统元数据、托管表版本与事务恢复，嵌入式后端采用 SlateDB |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
 | 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M1.2d`, `M2.2`–`M2.3`, `M3.2` | `DatabaseEntry`, `DatabaseRegistry`, `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
+| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | SQL `Parser` 入口、不可变语句/表达式 `AST` 定义与词法/语法位置 `Span` 错误契约 |
@@ -286,7 +286,7 @@ flowchart LR
 - **M1.2c-3b** 启用带元数据安全边界的原生 GC。验证压实、暂停写者恢复、回收中断及事务决议保留。
 - **M1.2c-3c** 接入指标并测量本地和对象存储的延迟、吞吐、恢复与请求放大。见[性能报告](../perf/6-ledger.md)。
   - **TODO · WAL 刷盘与发布锁优化**。保留当前持久确认和发布锁。后续在本地与 S3 对比默认刷盘间隔、短间隔和主动刷盘，记录提交 p99、吞吐和请求放大。缩短持锁时间前，验证 `durable_seq` 推进时已有快照和事务的读视图保持稳定，未持久化写入不可见，丢应答和接管后的决议可恢复。
-- **M1.2d** 在 `brew-catalog` 实现 `DatabaseEntry` 注册、按名称和 ID 查找、条件更新与删除。显式初始化并校验格式，用 `MemoryLedger` 和本地 `SlateLedger` 验证。运行 `cargo test -p brew-catalog --test database` 和 `cargo test -p brew-catalog --test database_slate`。账号和系统设置留到各自功能接入。
+- **M1.2d** 在 `brew-ledger` 实现 `DatabaseEntry` 注册、按名称和 ID 查找、条件更新与删除。显式初始化并校验格式，用 `MemoryLedger` 和本地 `SlateLedger` 验证。运行 `cargo test -p brew-ledger --test database` 和 `cargo test -p brew-ledger-slate --test database`。账号和系统设置留到各自功能接入。
 - **选型**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审后记录选型与限制。
 - **验收**：重启后名称、ID 和版本一致。同名并发创建仅一方成功，删除再创建获得新 ID。损坏或版本不支持时拒绝打开，禁止静默初始化空库。
 

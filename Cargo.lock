@@ -127,12 +127,8 @@ version = "0.1.0"
 dependencies = [
  "brew-cellar",
  "brew-common",
- "brew-filesystem",
  "brew-ledger",
- "brew-ledger-slate",
  "brew-txn",
- "futures-util",
- "tokio",
 ]
 
 [[package]]

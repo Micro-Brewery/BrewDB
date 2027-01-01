@@ -15,10 +15,10 @@ In standalone mode, both data files and metadata reside together in the target `
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | `brew-runtime` |
-| `brew-ledger` | Layer 1 | `brew-common` | Provides versioned key-value storage, snapshots, atomic commits and recovery for system objects and managed tables. Callers own models, encoding and indexes. The embedded backend uses SlateDB. | No dependencies on Cellar, SQL or external metadata databases |
+| `brew-ledger` | Layer 1 | `brew-common` | Persists database registrations (`DatabaseEntry`) and indexes through `DatabaseRegistry`. Provides versioned key-value storage, atomic publication and recovery for system objects and managed tables. The embedded backend uses SlateDB. | No dependencies on Cellar, SQL or external metadata databases |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | No dependency on specific storage formats or store backends; no SQL parsing or Catalog logic |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-ledger`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | Owns `DatabaseEntry` and database registration indexes. Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
 
 ### 1.2 One table contract, two metadata authorities
 
@@ -120,15 +120,15 @@ During startup, pass the service registry to `MemoryLedger::with_metrics` or the
 
 #### M1.2d · Database registration
 
-[DatabaseRegistry](../../../crates/brew-catalog/src/database.rs) in `brew-catalog` stores one registration per database in `Namespace::System`. A `DatabaseEntry` contains a `DatabaseId`, name, engine name and ordered properties. Ledger supplies the `Revision`. Names match exact UTF-8 bytes. Engine owns the reserved `system` database. Each engine interprets its properties. Supply credentials by reference.
+[DatabaseRegistry](../../../crates/brew-ledger/src/database.rs) in `brew-ledger` stores one registration per database in `Namespace::System`. A `DatabaseEntry` contains a `DatabaseId`, name, engine name and ordered properties. Ledger supplies the `Revision`. Names match exact UTF-8 bytes. Engine owns the reserved `system` database. Each engine interprets its properties. Supply credentials by reference.
+
+A database registration describes what the engine needs to restore after restart. `DatabaseRegistry` owns the records, encoding and both indexes above the generic `Ledger` interface. The SQL catalog owns logical namespaces, name resolution and object dependencies and can model databases independently. The layers can refer to the same `DatabaseId`. A `DatabaseEntry` holds no runtime handle and does not serve as a `CatalogSet` entry.
 
 V1 uses `database/format`, `database/name/<UTF-8 name>` and `database/id/<16-byte ID>`. A name maps to the raw ID. The ID value encodes version byte 1, ID, name, engine, property count and property pairs in ascending key order. Strings are length-prefixed UTF-8. Lengths and counts use big-endian u32. A single zero byte marks a retired ID. Physical integrity checks belong to the backend.
 
 - Initialize the format marker explicitly. Open validates the format, records and both index directions in one snapshot. If the marker is missing, the format is unknown or the registry is inconsistent, opening fails. Only explicit initialization creates the registry.
 - The name index points to an ID and the ID key holds the entry. Creation requires both keys to be absent. Update and delete require both keys to match the expected revision. Both keys publish in one transaction. Updates preserve name and ID. After a lost acknowledgement, look up the original `AttemptId` and reuse the entry, conditions and attempt ID on retry.
 - Removing a registration frees the name and retains one marker key per retired ID. This prevents a new database from accessing the old `Namespace::Database`. Enumeration skips retired IDs. Data cleanup is separate.
-
-The registry preserves database names, identities and revisions across restarts. The planned `CatalogSet` groups SQL objects by namespace for name conflicts and transaction visibility. Database registration uses Ledger snapshots and conditional writes directly, without a second version chain.
 
 **M3.4 assembly**. In `brew-engine`, `DatabaseManager` opens and reuses an `AttachedDatabase` on demand. Detach releases only the runtime attachment. A private constructor dispatches by engine name. Cellar starts with managed `BrewCatalog` and will select `ObjectNativeCatalog` by property when standalone mode lands. Both use the same Cellar engine. Opening an unknown engine fails. Defer a separate factory and extension registry.
 

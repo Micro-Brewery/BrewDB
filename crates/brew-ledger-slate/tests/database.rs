@@ -1,8 +1,7 @@
 //! Database mounts survive a real SlateDB close and a fresh local mount.
-use brew_catalog::{DatabaseEntry, DatabaseRegistry};
 use brew_common::AttemptId;
 use brew_filesystem::{FileId, LocalFileSystem};
-use brew_ledger::{Decision, Ledger};
+use brew_ledger::{DatabaseEntry, DatabaseRegistry, Decision, Ledger};
 use brew_ledger_slate::SlateLedger;
 use std::{path::Path, sync::Arc, time::Duration};
 
