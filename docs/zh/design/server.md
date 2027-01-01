@@ -60,7 +60,7 @@
 |                                  v                                          |
 |  +-----------------------------------------------------------------------+  |
 |  | Query Engine (brew-parser / brew-planner / brew-exec / brew-formats)  |  |
-|  | Transaction Coordinator (brew-txn: 多库只读 / 单持久写库 / 2PC)       |  |
+|  | MetaTransaction (brew-txn: multi-DB reads / one persistent writer)    |  |
 |  | Cellar & Ledger (brew-cellar / brew-ledger / brew-vortex)             |  |
 |  | Async System Log Writer (有界缓冲 · 异步内部事务) & Audit Sink        |  |
 |  +----------------------------------+------------------------------------+  |

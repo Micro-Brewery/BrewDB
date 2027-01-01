@@ -183,10 +183,10 @@ flowchart LR
 | 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 版本化键值、快照、条件事务与决议查询，嵌入式后端采用 SlateDB |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
-| 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
+| 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `TransactionManager`、`Transaction`、`MetaTransaction`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
 | 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
+| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | SQL `Parser` 入口、不可变语句/表达式 `AST` 定义与词法/语法位置 `Span` 错误契约 |
@@ -298,7 +298,8 @@ flowchart LR
 #### `M1.4` · 事务协调与恢复
 
 - **前置依赖**：`M1.3`。在 `brew-txn` 定义事务参与方和会话状态边界，用 Ledger 集成测试验证事务生命周期，保持两个库的依赖独立。
-  - 在 `brew-txn` 实现 `DatabaseTransactionManager`/`DatabaseTransaction`/`CommitParticipant`、`TransactionCoordinator`（按需登记参与库、强制多库只读 / 单持久写库边界）与 `TransactionContext`（`Idle`/`InTransaction`/`Failed`）+ `TxnState` 双层状态机；
+  - 每个会话持有独立的 `TransactionContext`。每笔 `MetaTransaction` 按需向 `TransactionManager` 获取并复用库内 `Transaction`。用 `SessionState` 与 `TxnState` 分别描述会话和单笔事务。M2.2 结合真实 DDL 提交路径再评估是否需要 `CommitParticipant`。
+  - 执行 `cargo test -p brew-txn`。通过 `cargo tree -p brew-txn --edges normal` 确认 Ledger 仅用于测试。M3.4 再接入 Session。
 - **M1 验收**：验证多库读、单库持久写、第二持久写库拒绝及完整回滚、失败会话清理。进程重启后从决议恢复，未知结果不得报告回滚。此阶段无需对象 Head、Lease 或 2PC 文件。
 
 ### M2 · 托管 Cellar 与表存储（8 个 Slice）
@@ -405,7 +406,7 @@ flowchart LR
 - **前置依赖**：`M2.3`, `M3.1`。
 - **核心交付内容**（依据 [vector-engine.md](design/vector-engine.md) 第 6 节、[ledger-txn.md](design/ledger-txn.md) 第 9 节与 [query-engine.md](design/query-engine.md) 第 2 节）：
   - `brew-parser`：完整分析 SQL、DML、DDL、`COPY`、`REWRITE`、`EXPLAIN` 词法/语法解析与不可变 AST；
-  - `brew-catalog`：`CatalogSet` 6 组命名空间隔离、三级名与 `search_path` 解析、二段名 `x.t` 歧义检测、`ResolutionFingerprint` 预备语句失效指纹、反向依赖与 `CatalogCommitParticipant`；
+  - `brew-catalog`：`CatalogSet` 6 组命名空间隔离、三级名与 `search_path` 解析、二段名 `x.t` 歧义检测、`ResolutionFingerprint` 预备语句失效指纹、反向依赖与库内 DDL 协调；
   - `brew-functions`：核心内置标量、聚合（In-Place 紧凑字节态契约 `AggregateFunction`）、专用窗口（`WindowFunction`）与生成表函数（`TableFunction`），通过 `register_builtins` 一次性注册进 `system` Catalog（**零独立 `FunctionRegistry`**）；
   - `brew-planner`：Binder（`RelationId` + `ColumnId` 绑定、确定性类型提升重载、视图与 CTE 展开、关联子查询捕获）与强类型 `LogicalPlan` IR。
 - **强制自动化验收门禁**（[vector-engine.md](design/vector-engine.md) 第 8 节第 7 项与 [ledger-txn.md](design/ledger-txn.md) 第 10.2 节第 8 项）：

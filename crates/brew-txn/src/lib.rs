@@ -1,1 +1,7 @@
-//! Generic transaction coordination traits and session transaction state machine (Layer 1).
+//! Per-session coordination of lazily opened database transactions.
+
+mod context;
+mod transaction;
+
+pub use context::{SessionState, TransactionContext, TxnState};
+pub use transaction::{Access, Decision, Transaction, TransactionManager, TxnFuture};

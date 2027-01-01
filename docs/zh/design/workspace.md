@@ -47,7 +47,7 @@
 | --- | --- | --- | --- | --- |
 | 5 | `brew-ledger` | `lib` | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、原子提交和恢复。嵌入式后端为 SlateDB。 | `brew-common` |
 | 23 | `brew-ledger-slate` | `lib` | 持久化 Ledger 及私有文件系统适配器。 | `brew-common`, `brew-filesystem`, `brew-ledger` |
-| 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）、规范化读鲜度策略 `ViewLag`（`DEFAULT_VIEW_LAG`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
+| 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`Transaction`、`TransactionManager`）、规范化读鲜度策略 `ViewLag`（`DEFAULT_VIEW_LAG`）、跨库 `MetaTransaction`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | 自研 Vortex 编解码与 Reader/Writer：13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、列裁剪与延迟取列、谓词与 Runtime Filter 下推、物理文件统计（`VortexFileStats`）与可合并 HLL/KMV Sketch 同步生成、将 `brew-runtime::CachedBlockPin` 桥接至 `brew-vector::Buffer::Pinned` 并映射物理编码至核心压缩形态，零第三方重依赖 | `brew-common`, `brew-vector`, `brew-runtime` |
 
 ### Layer 2 · 对象存储原生存储引擎（Cellar）与 SQL 目录层

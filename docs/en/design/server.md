@@ -60,7 +60,7 @@ Each standalone service process hosts one `Engine` instance, decoupling the asyn
 |                                  v                                          |
 |  +-----------------------------------------------------------------------+  |
 |  | Query Engine (brew-parser / brew-planner / brew-exec / brew-formats)  |  |
-|  | Transaction Coordinator (brew-txn: multi-DB RO / 1 durable write /2PC)|  |
+|  | MetaTransaction (brew-txn: multi-DB reads / one persistent writer)    |  |
 |  | Cellar & Ledger (brew-cellar / brew-ledger / brew-vortex)             |  |
 |  | Async System Log Writer (bounded buffer · internal txn) & Audit Sink  |  |
 |  +----------------------------------+------------------------------------+  |

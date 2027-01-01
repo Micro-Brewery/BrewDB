@@ -13,3 +13,9 @@ workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-runtime.workspace = true
+
+[dev-dependencies]
+brew-filesystem.workspace = true
+brew-ledger.workspace = true
+brew-ledger-slate.workspace = true
+tokio.workspace = true

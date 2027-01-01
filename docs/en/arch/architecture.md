@@ -28,10 +28,10 @@ Engine (one per service process)
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
-    +--> Transaction Coordinator ----> | Cellar (selected catalog, snapshots,
+    +--> MetaTransaction ------------> | Cellar (selected catalog, snapshots,
     |      (protocol & cross-db)       |         Mem-tier, transactions, GC)
     |                                  |   ^   ^
-    +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
+    +--> Query Engine ---------------> | Catalog (SQL objects & DDL)
          |         |                   |   |   |
          |         | <== read/write => | Cellar TableStorage (.vortex / DV / PK LSM-SST)
          |                             | brew-filesystem (local, memory, S3)
@@ -48,7 +48,7 @@ DatabaseManager loads database registrations from BrewDB Ledger and opens databa
 | --- | --- |
 | BrewDB Ledger (`brew-ledger`) | Provides versioned key-value storage, atomic publication and recovery for system objects and managed tables. The embedded backend uses SlateDB. |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
-| Transaction Coordinator | Defines the generic per-database transaction protocol (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`) and session `TransactionContext`, enlists databases on demand, enforces the multi-database read / single-durable-write-database boundary, and coordinates commit and rollback. |
+| Transaction coordination (`brew-txn`) | Defines the generic per-database transaction protocol (`Transaction`, `TransactionManager`) and session `TransactionContext`, enlists databases on demand, enforces the multi-database read / single-durable-write-database boundary, and coordinates commit and rollback. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions, attached databases, and background maintenance (Head Log batch sealing/checkpointing, Mem-tier Seal/Checkpoint, Data/Index Compaction, TTL, and 3-part GC), managing the shared Worker Pool, memory and I/O budgets, and profiling events. |
 | `brew-filesystem` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. |
@@ -183,8 +183,8 @@ Within the SQL Engine, a transaction can still read multiple attached databases 
 | Object | Lifetime and responsibilities |
 | --- | --- |
 | Transaction Context | Lives with the Session (`brew-txn`) and tracks the transaction mode (autocommit or explicit) and the session’s current transaction state (`Idle`/`InTransaction`/`Failed`). |
-| Transaction Coordinator | One per transaction (`brew-txn`). Enlists databases on demand via the generic transaction protocol, enforces the single persistent write-database boundary, and coordinates commit, rollback, and resource release. |
-| Database Transaction | Created on first access to a database within a transaction and reused on subsequent access. For native databases, Cellar provides the transaction managing per-table `(table, commit)` views, Mem-tier/private table changes, cross-table 2PC coordination, and registered `CommitParticipant`s (such as the SQL Catalog). |
+| MetaTransaction | One per transaction (`brew-txn`). Enlists databases on demand via the generic transaction protocol, enforces the single persistent write-database boundary, and coordinates commit, rollback, and resource release. |
+| Database Transaction | Created on first access to a database within a transaction and reused on subsequent access. For native databases, Cellar provides the transaction managing per-table `(table, commit)` views, Mem-tier/private table changes, cross-table 2PC coordination, and staged SQL catalog changes. |
 
 In autocommit mode, each statement takes a fresh view, enters commit after successful execution, and rolls back in full on execution failure. Each client **structured batch API request runs as one self-contained atomic transaction** across all its input batches and does not join or span a multi-request explicit SQL transaction; an ordinary SQL explicit transaction starts with `BEGIN` and spans subsequent requests.
 
@@ -197,7 +197,7 @@ The coordinator checks write targets before side effects occur. It rejects a sta
 Each table's Head Log keeps two numbers strictly separated: **`commit` (dense monotonic per Head Log)** uniquely names log states, batches, Checkpoints, `floor`, uncertain-write resolution, and local cache-release pins; **`seq` (sparse `i64` per table)** orders row visibility, Deletion Vectors, and maintenance cutoffs (every `seq` in a new record strictly exceeds earlier committed `seq`s, and maintenance never draws a new `seq`).
 
 - **Per-table read views:** The writing node serves its local latest state by default (or may publish at commit to hide buffered writes). Replicas confirm each table Head via conditional GET (`If-None-Match`, 304 empty body when unchanged), guaranteeing visibility of every commit acknowledged at least `S` (default `1 s`; `S = 0` strict linearizable) before query start, subject to head-read deadline `G = 10 s` and retention window `T = 1 h` minus `max(S, G)` (all timed from confirming GET send). Across multiple tables, each table independently pins its own confirmed `(table, commit)` snapshot with **no cross-table atomic snapshot guarantee**.
-- **Independent evolution of definitions, state, and physical layouts:** The SQL Catalog manages immutable versioned `TableDefinition` objects and stable `UUIDv7` IDs persisted via the `catalog/` Name Registry Head Log, coordinating DDL via `CommitParticipant`. Dropping and recreating an object by name mints a fresh `UUIDv7` and table folder; existing dependencies never transfer by name.
+- **Independent evolution of definitions, state, and physical layouts:** The SQL Catalog manages immutable versioned `TableDefinition` objects and stable `UUIDv7` IDs persisted via the `catalog/` Name Registry Head Log, coordinating DDL through the database transaction. Dropping and recreating an object by name mints a fresh `UUIDv7` and table folder; existing dependencies never transfer by name.
 - **Point-lookup and scan parity:** Within a `(table, commit)` view, PK LSM-SST `batch_lookup`/`batch_fetch` and batch scans always return identical visible rows, unaffected by background compaction.
 
 ### Concurrent writes and conflict handling
@@ -250,7 +250,7 @@ The corrected order must count exactly once. Since the initial and final totals 
 
 ### Failure, cancellation, and recovery
 
-- **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
+- **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the MetaTransaction aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
 - **A storage error leaves the commit outcome unknown.** Return `CommitOutcomeUnknown` and prohibit blind new attempts; suspend new writes on the affected table and converge in the background via a new-generation lease takeover while blocking catalog reads on the writing node for up to `READ_BACK_WAIT = 1 min`. Independent healthy tables and databases continue serving.
 - **The transaction has committed but the response is lost.** A commit accepted by Head CAS stands even if the client times out or requests cancellation; the client must inspect visible state before retrying.
 - **Process crash recovery.** Deterministically replay from `catalog/`, per-table Head Logs (Checkpoint Packs + Batches + Window), and unresolved `transactions/<id>/{intent,decision}`, rebuilding local caches on demand. Never infer commitment from listings or timestamps. Fail closed to isolate any table failing integrity or feature checks. A crash immediately after the final acknowledgment above must recover three orders for 80, 50, and 20 yuan totaling 150 yuan.
@@ -542,7 +542,7 @@ Run acceptance tests against one standalone service process. The first release d
 | Scenario | Procedure and expected result |
 | --- | --- |
 | Cellar single-table atomicity and cross-table 2PC (no cross-table SI) | Without starting the SQL Engine, verify single-table Head CAS atomicity and read-dependent write serializability (I12); run cross-table 2PC (`intent` → `Prepare` → `decision` → `Resolve` → delete `intent` then `decision`) with crashes and takeovers at every stage, verifying all-or-nothing atomicity (I6) while confirming APIs and docs explicitly omit cross-table atomic snapshot isolation. |
-| SQL combined DDL and DML | Combine Catalog DDL and Cellar DML in one SQL transaction via `CommitParticipant`. Test commit, rollback, and crashes before and after durability, verifying consistency between `catalog/` registry and affected table Head Logs. |
+| SQL combined DDL and DML | Combine Catalog DDL and Cellar DML in one SQL transaction through the database transaction. Test commit, rollback, and crashes before and after durability, verifying consistency between `catalog/` registry and affected table Head Logs. |
 | Per-database snapshots and read-your-writes | Read A in an explicit transaction. Have another session commit appends to A and then B. Verify that the original transaction still sees the old contents of A but sees the new row on first reading B. Correct an existing row in A. Point lookups and scans must see only the corrected version, while other sessions still see the old value. Fresh snapshots see the correction after commit. |
 | Batch API vs. explicit SQL transactions | Verify each client structured batch API request commits or rolls back atomically across all batches as one standalone transaction and cannot join or span a multi-request explicit SQL `BEGIN` transaction, whereas ordinary SQL explicit transactions share a snapshot and commit across requests. |
 | Single persistent write target | Copy data from A to B and modify another schema in B. Verify atomic commit. In a new transaction, modify a temporary table and write to B, then attempt DDL in A. Verify that the DDL has no effect and that both the changes to B and the temporary table roll back. |
