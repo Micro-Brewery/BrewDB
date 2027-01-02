@@ -86,7 +86,7 @@ Postscript (variable size)
 Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 ```
 
-**支持范围**。写入 `VortexWriter` 的每批数据必须已物化筛选结果。写入失败时回滚本批已追加的段。文件可跨多批，`VortexReader::read` 单次最多返回 `MAX_VECTOR_CHUNK_SIZE` 行。打开时验证目录，读取时只解码投影列中与范围相交的段，再按物理行号切片和拼接。文件结构校验无法识别所有载荷位翻转，M2.2c-2 需要在叶引用中校验内容完整性。
+**支持范围**。写入 `VortexWriter` 的每批数据必须已物化筛选结果。写入失败时回滚本批已追加的段。文件可跨多批，`VortexReader::read` 单次最多返回 `MAX_VECTOR_CHUNK_SIZE` 行。打开时验证目录，读取时只解码投影列中与范围相交的段，再按物理行号切片和拼接。文件结构校验无法识别所有载荷位翻转，Cellar 按清单目录中的校验和验证叶内容。
 
 - 支持非空根 Struct 下的有符号和无符号 32/64 位整数、Bool、Binary、Utf8、List 和 Struct。逻辑 List 无元素可空性标志，因此文件中的元素类型统一声明为可空。保留空列表、空字节和 NULL 的区别。单个 Flat 段最多 65,536 行，每个 List 段最多 65,536 个子元素。暂不支持嵌套常量或内联数组树。
 - 支持标准 Struct、Chunked、Flat 布局。无符号整数在整块填充后仍能节省载荷空间时使用无补丁 FastLanes BitPacked，可叠加 FOR。解码后返回 Flat。标准常量、布尔位图和 VarBin 等由同一套向量接口处理。
@@ -100,7 +100,14 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 - `cargo xtask vortex-compat` 在临时目录重新生成三份官方文件，逐字节核对固定夹具，双向读取 17 组固定种子的整数样例以及混合类型和可空数据。两端依据输入规则校验值。不同 Writer 可选择不同的合法布局。
 - `cargo xtask vortex-compat --full` 扩展至 80 组，覆盖 UInt32 的 1–31 位和 UInt64 的 1–63 位无补丁编码。参考工程使用其支持的工具链，已验证 Rust 1.98.1。产物保存在 `target/vxinterop/`。
 
-**M2.2c-2 · 清单**。Cellar 定义叶的 Schema 和物理行到文件条目的映射。每个不可变叶使用一个完整 Vortex 文件。根用 Cellar 原生二进制格式保存目录、内联条目和删除掩码。掩码位置以过滤前的原始行号为准。托管模式可将整叶存成一个 Ledger 值。即使后端返回全部字节，列投影仍可减少解码工作。
+**M2.2c-2 · 清单**。[ManifestRoot::encode](../../../crates/brew-cellar/src/encoding/manifest.rs) 返回 `EncodedManifest`，包含二进制根和按目录顺序排列的不可变 Vortex 文件。调用方在内存中提供全部字节。M2.2d 定义持久引用，M2.2f 将托管叶写入 Ledger。
+
+- 根使用 Cellar v1 封装（类型 3），记录表 ID、叶容量和叶数。每项包含文件字节数、整叶 CRC32C、首尾分区键（规则版本和可空标签字节，含两端）及删除掩码。无删除时掩码字数为零。否则，小端序第 `i / 64` 个字的第 `i % 64` 位屏蔽过滤前的物理行 `i`。全部屏蔽的叶移出目录。可选的内联尾部复用无标志位的 AddFiles 文件列表编码，条目数小于叶容量。
+- 每个[清单叶](../../../crates/brew-cellar/src/encoding/manifest_leaf.rs)按物理文件一行排列。十列均非空，依次为 `file_seq`、`generation_id`、`row_count`、`byte_size`（UInt64），`min_seq`、`max_seq`（Int64），`schema_id`、`partition_spec_id`、`sort_order_id`（UInt32）和 `partition`（元素可空的 Binary 列表）。空列表、NULL 标签和空字节标签分别保留。根和每个叶各限 16 MiB，每个对象另有 16 MiB 的分区展开预算。叶容量和叶数各限 65,536。
+- [封存后的叶](../../../crates/brew-cellar/src/manifest_leaf.rs)持有不可变的 `brew-vector` 列批次。封存时将已排序的条目转成列，批内相同的数值字段使用常量向量。首次编码缓存 Vortex 字节和 CRC32C。恢复后的叶同时保留原始字节和解码后的列。不同根通过 `Arc<ManifestLeaf>` 共享两者。更新掩码时只复制受影响的掩码，保留原始物理行号。
+- `ManifestRoot::decode` 校验全部叶后才返回可用的根。校验覆盖校验和、Schema、行数、文件取值范围、布局定义、分区约束、排序及目录边界，包含已屏蔽的行。连续条目的 Schema、分区规则和排序规则相同时可复用布局检查结果。文件号在全部叶和内联尾部之间必须唯一。`VortexReader::segment_range` 将分区读取限制在单个 List 段内，以控制展开开销。
+- 直接读取编码结果时，`read_file` 接受叶序号和原始行号。`files_for_partition` 跳过范围不相交的叶，在候选叶和内联尾部精确匹配标签。两者都验证所选叶的完整校验和，仅检查本次访问的范围。全局校验由完整恢复负责。
+- [快照测试](../../../crates/brew-cellar/tests/data_file.rs)覆盖跨批次掩码位置、历史 Schema 和叶共享。[性能对比](../../perf/8-manifest.md)分别测量构建列、编码、恢复和物化独立文件描述的成本。
 
 **M2.4 · 数据文件**。以下对齐、统计与编码策略面向大型数据文件。小型内存文件无需为每列填充至 4 KiB。
 
@@ -207,13 +214,14 @@ v1 限制完整对象最多 16 MiB，每个集合最多 65,536 项，嵌套类�
 <a id="manifest-root"></a>
 ### 文件号段与清单根
 
-M2.1b-1 落地 [文件标识与号段](../../../crates/brew-cellar/src/data_file.rs) 和 [内存清单](../../../crates/brew-cellar/src/manifest.rs)。Catalog 持久化、按需读叶、检查点编解码、主键读取和 Vortex Footer 接入由后续阶段实现。
+M2.1b-1 落地 [文件标识与号段](../../../crates/brew-cellar/src/data_file.rs) 和 [内存清单](../../../crates/brew-cellar/src/manifest.rs)。M2.2c-2 支持在内存中读取编码后的叶。Catalog 持久化、按需从存储读取、检查点编解码和主键读取由后续阶段实现。
 
 - **分配**。Catalog 为每张表保存已分配最大编号 `h`，初始为 0。`FileSeqRange::reserve` 先检查正数 `count` 和加法溢出，再由持久化回调以 `h` 为条件推进到 `h + count`。只有确认成功后，并发写者才能通过 `try_next()` 消费 `(h, h + count]` 中的非零 u64。4096 只是号段大小示例。冲突后重读并重试，结果不明时放弃该次号段，禁止靠读取新高水位猜测归属。
 - **恢复**。托管表使用 Ledger 条件事务，独立表使用带写者租约校验的 Head CAS。号段预留独立于数据事务，不能随事务回滚、恢复旧 Snapshot 或切换代际回退。重启或接管时丢弃余号并重新申请，旧写者丧失发布权。编号允许空洞、乱序提交，永不复用。耗尽即报错。
 - **路径**。`FileSeq::relative_path()` 按 `format!("data/{:04x}/{:016x}.vortex", id >> 16, id)` 从表根定位文件。分片宽度至少四位。文件号与行可见性 `seq`、提交号 `commit` 独立，无需持久化 FileDirectory。
 - **清单**。`ManifestRoot` 借鉴 AMT 的两层结构。根可直接内联文件，也可引用按分区规则版本、分区值、文件号聚簇的不可变叶。各版本共享未变叶。根中的失效位图按原叶内位置屏蔽文件条目，行级 DV 仍按数据行或键生效。重聚簇只收集存活条目并重新确定位置，保留文件号、数据路径与主键 SST，旧根仍按原位图读取。
-- **当前接口**。`with_changes` 合并增删，`recluster` 重新聚簇。`files_for_partition` 按规则版本和分区编码做等值筛选，不对编码字节假设 SQL 顺序。根仅掌握当前文件集合，历史编号永不复用由分配协议保证。
+- **读取快照**。`ManifestRoot::files()` 和 `files_for_partition()` 逐项返回存活条目的借用视图 `DataFileRef`。数值方法只读所需字段，`partition()` 借用可空的字节切片。需要在快照生命周期外保留 `DataFile` 时调用 `to_owned()`。分区查询按规则版本和标签字节在有序批次内二分，另行检查内联尾部。该字节顺序不代表 SQL 顺序。
+- **变更**。`with_changes` 合并增删。显式调用 `recluster` 按存活条目重建叶，重新分组超出叶预算时可返回错误，原快照保持有效。历史文件号不复用由号段分配协议保证。
 
 <a id="table-state"></a>
 ### 3.1 单表提交与确定性回放

@@ -38,6 +38,10 @@ fn sliced_bitmaps_and_nested_fields_survive_cross_batch_projection() -> BrewResu
     writer.write(&batch.slice(1026, 1033)?)?;
     let reader = VortexReader::open(Arc::from(writer.finish()?))?;
     assert_eq!(reader.row_count(), 2058);
+    assert_eq!(reader.segment_range(0, 1024)?, 0..1025);
+    assert_eq!(reader.segment_range(0, 1025)?, 1025..2058);
+    assert!(reader.segment_range(0, 2058).is_err());
+    assert!(reader.segment_range(usize::MAX, 0).is_err());
     let chunk = reader.read(&[1, 0], 2..2057)?;
     assert_eq!(chunk.row_count(), 2055);
     let Form::Flat(Data::Int32(values)) = chunk.columns()[0].form() else {

@@ -7,6 +7,8 @@ mod commit;
 mod data_file;
 mod encoding;
 mod manifest;
+mod manifest_leaf;
+pub use manifest_leaf::DataFileRef;
 mod snapshot;
 mod table;
 mod table_metadata;
@@ -15,7 +17,7 @@ mod table_state;
 pub use catalog::{CatalogFuture, CellarCatalog, NamespaceIdent, TableIdent};
 pub use commit::{Action, Commit, CommitNumber, CommitStatus, SequenceNumber, TxnId};
 pub use data_file::{DataFile, FileSeq, FileSeqRange, GenerationId};
-pub use manifest::ManifestRoot;
+pub use manifest::{EncodedManifest, ManifestRoot};
 pub use snapshot::{CommitPinGuard, Snapshot, SnapshotSet};
 pub use table::Table;
 pub use table_metadata::{

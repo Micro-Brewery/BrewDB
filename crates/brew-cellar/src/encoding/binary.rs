@@ -24,7 +24,7 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32c(header: &[u8], body: &[u8]) -> u32 {
+pub(super) fn crc32c(header: &[u8], body: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &b in header.iter().chain(body) {
         crc = CRC_TABLE[((crc as u8) ^ b) as usize] ^ (crc >> 8);
