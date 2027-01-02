@@ -306,3 +306,118 @@ fn out_of_order_ranges_survive_manifest_rewrites_and_scattered_removals() {
         );
     }
 }
+
+#[test]
+fn snapshots_share_leaf_bytes_while_masks_keep_physical_positions() -> brew_common::BrewResult<()> {
+    use brew_cellar::ManifestRoot;
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    let metadata = table();
+    let id = |n| FileSeq(NonZeroU64::new(n).unwrap());
+    let files = (1..=67)
+        .rev()
+        .map(|n| DataFile {
+            file_seq: id(n),
+            schema_id: 2,
+            partition_spec_id: 2,
+            sort_order_id: 2,
+            partition: vec![if n <= 7 { None } else { Some(vec![]) }],
+            ..file()
+        })
+        .collect();
+    let prior = ManifestRoot::new(metadata.table_id(), NonZeroUsize::new(66).unwrap())
+        .with_changes(&metadata, files, &[])?;
+    let before = prior.encode()?;
+    let current = prior.with_changes(&metadata, vec![], &[id(1), id(8), id(64), id(65)])?;
+    let after = current.encode()?;
+    assert_ne!(before.root, after.root);
+    assert!(Arc::ptr_eq(&before.leaves[0], &after.leaves[0]));
+    let reader = brew_vortex::VortexReader::open(after.leaves[0].clone())?;
+    assert_eq!(reader.row_count(), 66);
+    assert_eq!(reader.schema().len(), 10);
+    for row in [65, 63, 7, 64, 0, 6, 8] {
+        let original = before.read_file(&metadata, 0, row)?.unwrap();
+        assert_eq!(original.file_seq, id(row as u64 + 1));
+        let live = !matches!(row, 0 | 7 | 63 | 64);
+        assert_eq!(
+            after.read_file(&metadata, 0, row)?,
+            live.then_some(original)
+        );
+    }
+    assert!(after.read_file(&metadata, 0, 66).is_err());
+    assert!(after.read_file(&metadata, usize::MAX, 0).is_err());
+    for tag in [None, Some(vec![]), Some(vec![0])] {
+        let tags = [tag];
+        assert_eq!(
+            after.files_for_partition(&metadata, 2, &tags)?,
+            current
+                .files_for_partition(2, &tags)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+    let restored = ManifestRoot::decode(&metadata, &after.root, &before.leaves)?;
+    assert!(restored.files().eq(current.files()));
+    let reencoded = restored.encode()?;
+    assert_eq!(reencoded.root, after.root);
+    assert!(Arc::ptr_eq(&before.leaves[0], &reencoded.leaves[0]));
+    let compact = restored.recluster().encode()?;
+    assert!(compact.leaves.is_empty());
+    assert!(
+        ManifestRoot::decode(&metadata, &compact.root, &[])?
+            .files()
+            .eq(current.files())
+    );
+    assert!(
+        ManifestRoot::decode(&metadata, &before.root, &before.leaves)?
+            .files()
+            .eq(prior.files())
+    );
+    Ok(())
+}
+
+#[test]
+fn pruning_skips_unrelated_leaf_payloads_but_restore_checks_every_leaf()
+-> brew_common::BrewResult<()> {
+    use brew_cellar::ManifestRoot;
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    let metadata = table();
+    let files = (1..=6)
+        .map(|n| DataFile {
+            file_seq: FileSeq(NonZeroU64::new(n).unwrap()),
+            partition: vec![Some(vec![(n as u8 - 1) / 2])],
+            ..file()
+        })
+        .collect();
+    let root = ManifestRoot::new(metadata.table_id(), NonZeroUsize::new(2).unwrap()).with_changes(
+        &metadata,
+        files,
+        &[],
+    )?;
+    let mut image = root.encode()?;
+    assert!(ManifestRoot::decode(&table(), &image.root, &image.leaves).is_err());
+    assert!(ManifestRoot::decode(&metadata, &image.root, &image.leaves[..2]).is_err());
+    image.leaves.swap(0, 1);
+    assert!(ManifestRoot::decode(&metadata, &image.root, &image.leaves).is_err());
+    image.leaves.swap(0, 1);
+    Arc::make_mut(&mut image.leaves[1])[4] ^= 1;
+    assert_eq!(
+        image
+            .files_for_partition(&metadata, 1, &[Some(vec![0])])?
+            .len(),
+        2
+    );
+    assert_eq!(
+        image.read_file(&metadata, 2, 1)?.unwrap().file_seq.0.get(),
+        6
+    );
+    assert!(
+        image
+            .files_for_partition(&metadata, 1, &[Some(vec![1])])
+            .is_err()
+    );
+    assert!(image.read_file(&metadata, 1, 0).is_err());
+    assert!(ManifestRoot::decode(&metadata, &image.root, &image.leaves).is_err());
+    Ok(())
+}

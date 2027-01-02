@@ -5,32 +5,48 @@ use crate::{DataFile, FileSeq, TableId, TableMetadata};
 use brew_common::{BrewError, BrewResult};
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-type Partition<'a> = (u32, &'a [Option<Vec<u8>>]);
+pub(crate) type Partition<'a> = (u32, &'a [Option<Vec<u8>>]);
 
-fn partition(file: &DataFile) -> Partition<'_> {
+pub(crate) fn partition(file: &DataFile) -> Partition<'_> {
     (file.partition_spec_id, &file.partition)
+}
+
+/// The wire image is shared across snapshots, independent of the removal mask.
+#[derive(Debug)]
+pub(crate) struct EncodedLeaf {
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) checksum: u32,
+}
+
+/// Root bytes plus the immutable Vortex files in directory order.
+#[derive(Clone, Debug)]
+pub struct EncodedManifest {
+    pub root: Vec<u8>,
+    pub leaves: Vec<Arc<[u8]>>,
 }
 
 /// A root entry shares its immutable leaf with earlier snapshots. Its mask
 /// belongs to the root and is copied only when another position is removed.
 #[derive(Clone, Debug)]
-struct Leaf {
-    files: Arc<[Arc<DataFile>]>,
+pub(crate) struct Leaf {
+    pub(crate) encoded: Arc<OnceLock<EncodedLeaf>>,
+    pub(crate) files: Arc<[Arc<DataFile>]>,
     min: FileSeq,
     max: FileSeq,
-    removed: Arc<Vec<u64>>,
-    live: usize,
+    pub(crate) removed: Arc<Vec<u64>>,
+    pub(crate) live: usize,
 }
 
 impl Leaf {
-    fn new(files: &[Arc<DataFile>]) -> Self {
+    pub(crate) fn new(files: &[Arc<DataFile>]) -> Self {
         let mut ids = files.iter().map(|file| file.file_seq);
         let first = ids.next().expect("only full leaves are sealed");
         let (min, max) = ids.fold((first, first), |(lo, hi), id| (lo.min(id), hi.max(id)));
         Self {
             files: Arc::from(files),
+            encoded: Arc::default(),
             min,
             max,
             removed: Arc::default(),
@@ -38,7 +54,7 @@ impl Leaf {
         }
     }
 
-    fn masked(&self, position: usize) -> bool {
+    pub(crate) fn masked(&self, position: usize) -> bool {
         self.removed
             .get(position / 64)
             .is_some_and(|word| word & (1 << (position % 64)) != 0)
@@ -91,10 +107,10 @@ impl Leaf {
 /// leaves. The smaller tail stays inline until another append fills it.
 #[derive(Clone, Debug)]
 pub struct ManifestRoot {
-    table_id: TableId,
-    leaf_capacity: NonZeroUsize,
-    leaves: Vec<Leaf>,
-    inline: Vec<Arc<DataFile>>,
+    pub(crate) table_id: TableId,
+    pub(crate) leaf_capacity: NonZeroUsize,
+    pub(crate) leaves: Vec<Leaf>,
+    pub(crate) inline: Vec<Arc<DataFile>>,
 }
 
 impl ManifestRoot {
@@ -277,7 +293,7 @@ pub(crate) mod tests {
         FileSeq(NonZeroU64::new(n).unwrap())
     }
 
-    fn file(n: u64) -> DataFile {
+    pub(crate) fn file(n: u64) -> DataFile {
         DataFile {
             file_seq: id(n),
             generation_id: GenerationId(NonZeroU64::MIN),

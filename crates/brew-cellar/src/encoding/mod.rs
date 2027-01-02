@@ -2,4 +2,6 @@
 
 mod binary;
 mod commit;
+mod manifest;
+mod manifest_leaf;
 mod table_metadata;

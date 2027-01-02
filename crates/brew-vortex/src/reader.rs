@@ -29,6 +29,22 @@ impl VortexReader {
     pub fn row_count(&self) -> u64 {
         self.index.rows
     }
+    /// Physical row interval of the flat segment containing `row` in one
+    /// column. Boundaries can differ by column. No segment payload is read.
+    pub fn segment_range(&self, column: usize, row: u64) -> BrewResult<Range<u64>> {
+        let parts = self
+            .index
+            .columns
+            .get(column)
+            .ok_or_else(|| BrewError::invalid_input("Vortex projection out of bounds"))?;
+        let i = parts.partition_point(|p| p.rows.end <= row);
+        parts
+            .get(i)
+            .filter(|part| part.rows.contains(&row))
+            .map(|part| part.rows.clone())
+            .ok_or_else(|| BrewError::invalid_input("Vortex row out of bounds"))
+    }
+
     /// Read an absolute physical row range in projection order. A read
     /// returns at most one batch; repeated column indices are allowed.
     pub fn read(&self, projection: &[usize], range: Range<u64>) -> BrewResult<Chunk> {

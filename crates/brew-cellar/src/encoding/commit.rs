@@ -19,7 +19,7 @@ const SHARED_LAYOUT: u8 = 4;
 const SHARED_PARTITION: u8 = 8;
 
 // Fixed wire charge, independent of the target's Vec representation.
-const COMPONENT_COST: usize = 24;
+pub(super) const COMPONENT_COST: usize = 24;
 type Partition = Vec<Option<Vec<u8>>>;
 type Layout = (GenerationId, u32, u32, u32);
 
@@ -250,7 +250,7 @@ impl Encoder {
         }
     }
 
-    fn partition(&mut self, values: &Partition) -> BrewResult<()> {
+    pub(super) fn partition(&mut self, values: &Partition) -> BrewResult<()> {
         self.count(values.len())?;
         for tag in values {
             if let Some(bytes) = tag {
@@ -263,16 +263,21 @@ impl Encoder {
         Ok(())
     }
 
-    fn files(&mut self, files: &[DataFile], bits: u8) -> BrewResult<()> {
+    pub(super) fn files(
+        &mut self,
+        files: &[impl std::borrow::Borrow<DataFile>],
+        bits: u8,
+    ) -> BrewResult<()> {
         self.count(files.len())?;
         if bits & SHARED_LAYOUT != 0 {
-            self.layout(layout(&files[0]));
+            self.layout(layout(files[0].borrow()));
         }
         if bits & SHARED_PARTITION != 0 {
-            self.partition(&files[0].partition)?;
+            self.partition(&files[0].borrow().partition)?;
         }
         let mut base = 0;
         for f in files {
+            let f = f.borrow();
             self.varint(f.file_seq.0.get() - base);
             if bits & ADD_DELTA != 0 {
                 base = f.file_seq.0.get();
@@ -331,7 +336,7 @@ impl Decoder<'_> {
         ))
     }
 
-    fn partition(&mut self, copies: usize, budget: &mut usize) -> BrewResult<Partition> {
+    pub(super) fn partition(&mut self, copies: usize, budget: &mut usize) -> BrewResult<Partition> {
         let count = self.count(1)?;
         let mut values = Vec::new();
         for _ in 0..count {
@@ -351,7 +356,7 @@ impl Decoder<'_> {
         Ok(values)
     }
 
-    fn files(
+    pub(super) fn files(
         &mut self,
         bits: u8,
         remaining: &mut usize,
