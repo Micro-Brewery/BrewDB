@@ -25,7 +25,7 @@ fn encode(epoch: u64, state: u8) -> [u8; 26] {
     bytes[1..9].copy_from_slice(&epoch.to_be_bytes());
     bytes[9] = state;
     // Content-derived ETags must not repeat after an accidental delete and recovery.
-    bytes[10..].copy_from_slice(&brew_common::AttemptId::new_v7().to_bytes());
+    bytes[10..].copy_from_slice(&brew_common::id::generate_uuid_v7_u128().to_be_bytes());
     bytes
 }
 

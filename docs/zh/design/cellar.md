@@ -17,7 +17,7 @@ M2.1c 在 [catalog.rs](../../../crates/brew-cellar/src/catalog.rs) 定义可动�
 - **表句柄**。[Table](../../../crates/brew-cellar/src/table.rs) 保存打开时的名称、稳定 `TableId` 和共享 Catalog。创建和打开先解析身份，后续按 ID 访问。改名不会使句柄转向其他表。同名重建必须分配新 ID，按名删除和改名须同时匹配预期 ID。 托管模式由 `BrewCatalog` 显式映射 SQL 表和列身份到 Cellar。原生建表可以复用 UUID 值，两侧保留独立类型。
 - **版本**。[Snapshot](../../../crates/brew-cellar/src/snapshot.rs) 固定一份 `Arc<TableState>`。最新读取按 Catalog 一致性策略选取版本，指定提交号只能返回该版本。不可用时返回错误。读取旧版本不能从当前时间重新开始计算保留期，后端须证明原文件仍受保护。克隆共享本地 Pin，最后一个引用释放时解除。远端 GC 仍由保留期约束。
 - **事务读取**。`SnapshotSet` 按表固定一次，禁止覆盖第一次选择的版本。各表独立选取快照，共用一个单调时钟域。Linux 默认使用 `CLOCK_BOOTTIME`，其他平台须通过 `Snapshot::with_clock` 注入休眠时仍前进的共享时钟。同一次启动的计时值不能持久化后跨重启复用。缓存最早截止时间，读新 Morsel 前可常数时间检查。详见第 4 节。
-- **提交**。`commit_many` 要求非空、每表一次、同一尝试 ID。用每张表的下一提交号校验版本，在同一决议中发布所有变更，按输入顺序返回快照。单表提交复用这一入口。已确认冲突不得部分生效。应答丢失时保留原尝试 ID，调用 `CellarCatalog::resolve` 获取 `CommitStatus`。目录按尝试 ID 核实整批提交，表句柄不提供决议查询。`Committed` 表示已提交，只有 `Aborted` 允许换新尝试 ID。`Unknown` 表示查询成功但结果未定，查询失败返回 `Err`。后两种情况都必须保留原 ID 与文件引用。相同尝试 ID 不能绑定另一组变更。跨表原子写不提供跨表快照隔离。
+- **提交**。`commit_many` 要求非空、每表一次、同一事务 ID。用每张表的下一提交号校验版本，在同一决议中发布所有变更，按输入顺序返回快照。单表提交复用这一入口。已确认冲突不得部分生效。应答丢失时保留原事务 ID，调用 `CellarCatalog::resolve` 获取 `CommitStatus`。目录按事务 ID 核实整批提交，表句柄不提供决议查询。`Committed` 表示已提交，只有 `Aborted` 允许换新事务 ID。`Unknown` 表示查询成功但结果未定，查询失败返回 `Err`。后两种情况都必须保留原 ID 与文件引用。相同事务 ID 不能绑定另一组变更。跨表原子写不提供跨表快照隔离。
 - **文件号段**。`reserve_file_seq` 按表独立确认分配，不改变提交号和行序列。禁止根据历史快照回退分配上界。
 
 ### 1.1 Crate 职责与 Catalog 边界
@@ -178,7 +178,7 @@ M2.1b-1 落地 [文件标识与号段](../../../crates/brew-cellar/src/data_file
 <a id="table-state"></a>
 ### 3.1 单表提交与确定性回放
 
-M2.1b-2 将 [Action 和 Commit](../../../crates/brew-cellar/src/commit.rs) 定义在同一个模块。`Action` 描述单项逻辑变更。`Commit` 将非空变更集合、表 ID、提交号、尝试 ID 和数据序列高水位绑定为一个原子单元。尝试 ID 由调用方提供，Catalog 负责消歧与去重。独立模式的日志 Record 还可携带租约和编码信息，托管模式直接使用 Ledger。
+M2.1b-2 将 [Action 和 Commit](../../../crates/brew-cellar/src/commit.rs) 定义在同一个模块。`Action` 描述单项逻辑变更。`Commit` 将非空变更集合、表 ID、提交号、事务 ID 和数据序列高水位绑定为一个原子单元。事务 ID 由调用方提供，Catalog 负责消歧与去重。独立模式的日志 Record 还可携带租约和编码信息，托管模式直接使用 Ledger。
 
 [TableState](../../../crates/brew-cellar/src/table_state.rs) 从已验证的表定义、初始代际和空清单开始，提交号与序列高水位均为零。每次 `state.apply(&commit)` 只接受同一张表的下一个提交号。它返回新状态，不执行 I/O。任一步失败都保留原状态。文件号预留上界由 Catalog 独立保存。
 

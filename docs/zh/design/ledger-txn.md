@@ -34,13 +34,15 @@
 
 `CellarCatalog` 由 `brew-cellar` 定义，覆盖命名空间和表的创建、枚举、加载、重命名与删除，按版本加载读视图、校验预期版本、提交变更和查询不确定写的结果。调用方提交逻辑变更，无需持有 ETag 或拼装 Head 路径。两种实现共享 Action 语义、确定性回放、冲突规则和快照可见性。跨表写必须全成或全败，不承诺跨表快照隔离。
 
-M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog 内对一组表提交提供单一决议。表的名称仅在打开时解析，后续访问使用稳定 ID。按提交号读取历史由 Catalog 的保留历史支持，不能把表提交号转换成 Ledger Revision。 托管模式下，`brew-catalog` 中的 `BrewCatalog` 负责对接库级事务协议。对同一提交尝试，`CommitStatus::Committed` 和 `Aborted` 分别对应 `Some(Decision::Committed)` 和 `Some(Decision::Aborted)`，`Unknown` 对应 `None`，查询错误独立传播。独立模式在 Cellar 内完成决议查询。
+M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog 内对一组表提交提供单一决议。表的名称仅在打开时解析，后续访问使用稳定 ID。按提交号读取历史由 Catalog 的保留历史支持，不能把表提交号转换成 Ledger Revision。 托管模式下，`brew-catalog` 中的 `BrewCatalog` 负责对接库级事务协议。对同一事务，`CommitStatus::Committed` 和 `Aborted` 分别对应 `Some(Decision::Committed)` 和 `Some(Decision::Aborted)`，`Unknown` 对应 `None`，查询错误独立传播。独立模式在 Cellar 内完成决议查询。
+
+引擎、Cellar 和 Ledger 各自定义不可排序的 `TxnId`。一对一提交时，适配器可按相同 UUID 显式构造目标类型。独立的子事务必须分配各自的 ID，恢复时需要保留对应关系。SlateLedger v1 决议键仍为 `0x01` 加原 16 字节 UUID。升级前的未决提交使用原尝试 UUID 查询。
 
 ### 1.3 托管提交与恢复
 
-1. 先写入不可变文件并确认可读。提交携带稳定表 ID、预期版本、尝试 ID、Action 及新文件引用。
+1. 先写入不可变文件并确认可读。提交携带稳定表 ID、预期版本、事务 ID、Action 及新文件引用。
 2. `brew-catalog` 的 `BrewCatalog` 将变更映射到 Ledger。对涉及目录和表的 DDL 或多表写，必须校验所有前置条件并原子发布。冲突不得部分生效。持久化决议后才返回成功。
-3. 应答丢失时按原尝试 ID 查决议。结果未知期间保留引用候选，禁止重新生成一次逻辑提交或提前 GC。重启从 Ledger 恢复目录、快照和事务决议。不可用时报告错误，禁止回退读取对象 Head。
+3. 应答丢失时按原事务 ID 查决议。结果未知期间保留引用候选，禁止重新生成一次逻辑提交或提前 GC。重启从 Ledger 恢复目录、快照和事务决议。不可用时报告错误，禁止回退读取对象 Head。
 4. 每张表同一时刻只有一个写入权威。托管路径不生成第二套 Head Log。切换模式必须显式迁移、隔离旧写者并核对版本和文件可达性。首版不假设支持在线迁移。
 
 嵌入式后端使用 SlateDB，分布式部署方案待定。验收须覆盖两种实现的同一操作序列、并发版本冲突、提交后丢应答、重启、失败回滚、多表原子性及无双写。仅通过对象存储 C1–C9 无法证明托管实现达标。
@@ -49,7 +51,7 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 
 `Arc<dyn Ledger>` 的异步方法均返回借用实现和输入的装箱 `Send` Future。当前内存后端每次调用为 Future 分配一次内存。契约仅依赖 `brew-common`，不暴露执行器和后端类型。在计算 Worker 外等待操作。`MemoryLedger` 在一次轮询内持互斥锁同步完成操作，持锁期间不挂起。锁竞争可能阻塞轮询线程。
 
-未轮询的提交没有副作用。轮询后取消、超时或丢失应答时保留原操作及文件引用，优先按原 AttemptId 查决议。未知时仅可用同一 ID 和相同操作重试，禁止推断回滚或释放文件。
+未轮询的提交没有副作用。轮询后取消、超时或丢失应答时保留原操作及文件引用，优先按原 TxnId 查决议。未知时仅可用同一 ID 和相同操作重试，禁止推断回滚或释放文件。
 
 成功发布的 Revision 严格递增，允许跳号。持久化后端重启后不得复用版本。活跃读视图依托后端 MVCC，长期业务历史和时间旅行归 Cellar 管理。
 
@@ -57,11 +59,11 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 
 通过 `LedgerRead` 点读和扫描。直接读取最新状态，分页从第一页起持有同一 `Ledger::snapshot()` 视图，初始空快照始终为空，不支持按任意历史版本创建快照。扫描按命名空间内键字节升序，空前缀匹配全部，页长必须为正。仅当还有可见记录时返回排他的续页键。直接扫描拒绝续页。事务分页期间保持暂存集不变。
 
-通过 `Ledger::begin(attempt)` 创建短期 `LedgerTransaction`，读取起始快照及暂存变更。未提交记录没有 Revision。同步 `apply` 每键仅暂存一个操作。`Put` 与 `Check` 的 `None` 要求键不存在，`Some` 要求精确匹配 Revision。`Delete` 要求精确版本。暂存出错或没有变更时拒绝提交，回滚或放弃不登记决议。
+通过 `Ledger::begin(txn_id)` 创建短期 `LedgerTransaction`，读取起始快照及暂存变更。未提交记录没有 Revision。同步 `apply` 每键仅暂存一个操作。`Put` 与 `Check` 的 `None` 要求键不存在，`Some` 要求精确匹配 Revision。`Delete` 要求精确版本。暂存出错或没有变更时拒绝提交，回滚或放弃不登记决议。
 
-提交时原子检查所有条件。任一读取或写入的键、扫描的整个命名空间内前缀自开始后有变更均冲突，包括读取缺失、分页范围内幻读及创建后删除。将按键排序的操作（含条件和载荷）、读取键集合及命名空间与前缀集合绑定到尝试 ID，隐式读取不绑定读值或起始版本。需要固定依赖版本时使用显式 Check。先匹配已有决议再检查冲突，同 ID 异操作报错，完全相同则返回原决议。成功原子发布所有变更及决议，冲突仅记录操作及终态 Conflict。
+提交时原子检查所有条件。任一读取或写入的键、扫描的整个命名空间内前缀自开始后有变更均冲突，包括读取缺失、分页范围内幻读及创建后删除。将按键排序的操作（含条件和载荷）、读取键集合及命名空间与前缀集合绑定到事务 ID，隐式读取不绑定读值或起始版本。需要固定依赖版本时使用显式 Check。先匹配已有决议再检查冲突，同 ID 异操作报错，完全相同则返回原决议。成功原子发布所有变更及决议，冲突仅记录操作及终态 Conflict。
 
-[`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs) 显式创建独立内存实例。视图共享有序索引，首次写共享索引需复制键及记录指针，旧索引随最后一个视图释放。仅为活跃事务保留必要的删除版本，检测并发插入后删除。为支持幂等重试，实例保留原始操作及载荷、成功和冲突决议，内存随尝试次数增长。[契约测试](../../../crates/brew-ledger/tests/contract.rs) 覆盖公开实现。
+[`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs) 显式创建独立内存实例。视图共享有序索引，首次写共享索引需复制键及记录指针，旧索引随最后一个视图释放。仅为活跃事务保留必要的删除版本，检测并发插入后删除。为支持幂等重试，实例保留原始操作及载荷、成功和冲突决议，内存随事务数增长。[契约测试](../../../crates/brew-ledger/tests/contract.rs) 覆盖公开实现。
 
 持久化后端仍须在应答前持久化决议及对应变更。M1.2 使用 SlateDB，需明确格式校验、写者独占、持久初始化、恢复开销上界以及损坏和缺失数据的处理。M1.3 验证原子提交与决议恢复。
 
@@ -70,7 +72,7 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 `brew-ledger-slate` 在此阶段仅提供[本地集成测试](../../../crates/brew-ledger-slate/tests/slate_contract.rs)，执行 `cargo test -p brew-ledger-slate --test slate_contract`。测试使用 Rust 1.91、SlateDB 0.19.0 和 object_store 0.14.2 的 `LocalFileSystem`，开启 `with_fsync(true)`，禁用定时刷新和 GC。Engine 尚未接入持久化 Ledger。
 
 - 同一个 `SerializableSnapshot` 事务写入示例记录和决议。提交后默认读取已可见，`DurabilityLevel::Remote` 在显式刷新前仍不可见。写者调用 `flush` 并等待 `await_durable()`，确认两条记录具有同一提交序号后直接退出，跳过关闭流程。另一进程重开后核对载荷和原序号。该测试覆盖进程退出，断电恢复及 SlateDB 序号到 Ledger Revision 的映射仍待验证。
-- 读取缺失键、扫描空前缀范围或只读取前缀第一页的第一条记录后，另一事务在对应范围内插入记录。原事务必须检测到冲突，读取不相交前缀的事务仍可提交。后续适配器需要单独处理冲突决议的持久化、同一 AttemptId 重试和仅发布已持久化数据的读视图。
+- 读取缺失键、扫描空前缀范围或只读取前缀第一页的第一条记录后，另一事务在对应范围内插入记录。原事务必须检测到冲突，读取不相交前缀的事务仍可提交。后续适配器需要单独处理冲突决议的持久化、同一 TxnId 重试和仅发布已持久化数据的读视图。
 - object_store 原生本地后端不支持条件覆盖（If-Match），原生语义探针关闭 GC。生产路径使用 BrewDB 的条件写挂载，见 M1.2c-3b。
 
 **存储适配边界。** BrewDB 对本地目录和对象存储统一使用 `brew_filesystem::FileSystem`。宿主按存储作用域解析挂载，将 `Arc<dyn FileSystem>` 交给持久化 Ledger 后端。仅 `brew-ledger-slate` 内部的 `SlateFileSystem` 为 SlateDB 实现 Arrow `ObjectStore`，将请求转发给该挂载。通用 Ledger 接口和文件系统公共 API 均不暴露 Arrow 类型。当前 S3 后端在内部使用 `object_store` SDK，后续可独立替换 SDK 和 HTTP 客户端。
@@ -81,9 +83,9 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 
 宿主在 Tokio 运行时中将独立的挂载和专用非空前缀传给 [SlateLedger](../../../crates/brew-ledger-slate/src/lib.rs)。`create` 仅初始化空目录，在前缀下条件创建 `IDENTITY`，并在 `db/` 中持久化相同标识。`open` 校验格式、Manifest 和库内标识。初始化中断留下的目录需显式处理。一个前缀只允许一个活跃写者，交接前调用 `close`。当前不接入 Engine，断电恢复仍需单独验证。
 
-[编码](../../../crates/brew-ledger-slate/src/codec.rs)使用单字节标签隔离内部元数据、尝试决议、系统记录及数据库记录。数据库记录的键包含固定宽度数据库 ID，业务键保留原始字节顺序。编码后的键最长 65535 字节。记录和成功决议取 SlateDB 原生提交序号作为 Revision。成功事务同时写入最新成功标记，只有该盲写标记通过 `unmark_write` 排除写冲突。初始标记缺失表示从未成功提交。冲突仅登记终态，不能推进 Revision。决议保留规范化的完整操作、载荷及读取依赖，空间随尝试次数增长。
+[编码](../../../crates/brew-ledger-slate/src/codec.rs)使用单字节标签隔离内部元数据、事务决议、系统记录及数据库记录。数据库记录的键包含固定宽度数据库 ID，业务键保留原始字节顺序。编码后的键最长 65535 字节。记录和成功决议取 SlateDB 原生提交序号作为 Revision。成功事务同时写入最新成功标记，只有该盲写标记通过 `unmark_write` 排除写冲突。初始标记缺失表示从未成功提交。冲突仅登记终态，不能推进 Revision。决议保留规范化的完整操作、载荷及读取依赖，空间随事务数增长。
 
-[事务](../../../crates/brew-ledger-slate/src/transaction.rs)使用 `SerializableSnapshot` 及原生 MVCC。分页注册完整前缀读范围。并发提交共享发布屏障直到 `await_durable` 完成，SlateDB 按自身周期批量刷盘。新读视图在固定序号时短暂独占屏障，可能等待正在刷盘的提交。已固定的快照仍可读取。提交首次轮询后由后台任务继续处理，调用方取消等待不撤销提交。持久化结果未知时拒绝新视图，重开后按原 AttemptId 查询。并发重试必须解析获胜决议。
+[事务](../../../crates/brew-ledger-slate/src/transaction.rs)使用 `SerializableSnapshot` 及原生 MVCC。分页注册完整前缀读范围。并发提交共享发布屏障直到 `await_durable` 完成，SlateDB 按自身周期批量刷盘。新读视图在固定序号时短暂独占屏障，可能等待正在刷盘的提交。已固定的快照仍可读取。提交首次轮询后由后台任务继续处理，调用方取消等待不撤销提交。持久化结果未知时拒绝新视图，重开后按原 TxnId 查询。并发重试必须解析获胜决议。
 
 [文件系统适配](../../../crates/brew-ledger-slate/src/fs.rs)仅在本 crate 内实现。阻塞目录操作交给 Tokio 阻塞线程。分段上传暂存各段直到完整发布，大对象会产生内存开销。资源准入和性能仍需评估。
 
@@ -94,7 +96,7 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 - 支持 `PREFIX_LOCK` 的本地挂载在阻塞线程上非阻塞独占锁定目录 inode。锁冲突立即失败，`takeover` 也不能抢锁。不得从外部移动、替换目录或混用不同挂载机制。进程退出释放锁。以 `ExpectCurrent` 校验 SlateDB Manifest 的写者代次。
 - 对象后端通过条件创建或 CAS 发布 `OWNER`。记录包含格式版本、预留的 SlateDB 写者代次、空闲/占用/初始化状态和随机标识，避免相同内容复用 ETag。初始化未完成时拒绝打开和接管。正常关闭先停库，再按原 ETag 释放所有权，保留代次。没有超时或心跳。异常退出、丢失关闭应答或仅丢弃句柄都不能证明所有权已释放。
 - 确认需要接管后显式调用 `SlateLedger::takeover(fs, prefix)`。从预留代次和 Manifest 当前代次的较大值递增，用 `AssignIfGreater` 交给 SlateDB 隔离旧写者及其 WAL。延迟的旧打开请求不能自动递增重抢。首次迁移没有 OWNER 的历史对象库前必须停掉所有旧版本写者，禁止新旧版本混跑。损坏的 OWNER 或未完成初始化需要人工恢复，禁止直接删除控制对象解锁。
-- OWNER 协调前缀的打开和释放，连接初始化结束前执行最后一次所有权校验。预留 OWNER 不代表交接完成。在 SlateDB 隔离旧代次和 WAL 前，旧写者仍可能确认已持久化的事务，新写者必须恢复该事务和决议。以接管成功返回新句柄为交接完成点。提交结果不确定时，按原 AttemptId 向新写者查询。
+- OWNER 协调前缀的打开和释放，连接初始化结束前执行最后一次所有权校验。预留 OWNER 不代表交接完成。在 SlateDB 隔离旧代次和 WAL 前，旧写者仍可能确认已持久化的事务，新写者必须恢复该事务和决议。以接管成功返回新句柄为交接完成点。提交结果不确定时，按原 TxnId 向新写者查询。
 - 常规读取、扫描、事务操作和提交均不访问 OWNER。操作检查本地 Ledger 状态和 SlateDB 原生关闭通知。SlateDB 后台刷新写者 Manifest，默认周期为 1 秒，发布 WAL 时也可发现隔离。无额外心跳。新写入需通过原生隔离和持久化确认。重放已有决议不产生新写入。
 - 在观察到隔离前，旧实例可能返回过期元数据，包括尚未看到的决议。进程暂停或网络故障期间，此窗口没有确定上限。使用新实例前须将客户端流量从旧实例切走。观察到关闭后，已固定的快照及事务本地写集也拒绝新读取。在途调用可能与交接重叠。
 
@@ -118,7 +120,7 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 启动时将服务注册表传给 `MemoryLedger::with_metrics` 或 `SlateLedger` 的 `create_with_metrics`、`open_with_metrics`、`takeover_with_metrics`。原入口默认关闭指标。同一注册表中每种后端注册一次，由宿主共享句柄。Slate 打开失败不会发布描述符。替换已注册实例时需更换注册表，当前不支持在原注册表中热替换。
 
 - 两个后端直接使用 [LedgerMetrics](../../../crates/brew-ledger/src/metrics.rs)。`ledger.operations`、`errors`、`duration` 按后端和操作统计已完成调用。耗时取整到微秒，上限 60 秒。失败同时计入完成和错误。活跃视图统计客户端持有的快照和事务。未轮询的提交没有结果。Slate 后台任务从开始执行时计时，调用方放弃等待后仍记录结果。`ledger.transactions` 区分提交、冲突、已验证的重放和错误，冲突属于正常决议。
-- `ledger.fenced` 在每个已注册句柄首次观察到原生 `Closed(Fenced)` 时记一次。空闲句柄可能直到下次操作或关闭时才记录。`ledger.durable_wait` 记录发布时等待原生持久化的时间。不同调用的时间可能重叠。[Slate 适配层](../../../crates/brew-ledger-slate/src/metrics.rs) 每轮采集读取一次原生快照，跨压实 Worker 汇总。仅以固定标签区分缓存结果、条目类型和 GC 资源，不导出键、前缀、尝试 ID 或 Worker ID。
+- `ledger.fenced` 在每个已注册句柄首次观察到原生 `Closed(Fenced)` 时记一次。空闲句柄可能直到下次操作或关闭时才记录。`ledger.durable_wait` 记录发布时等待原生持久化的时间。不同调用的时间可能重叠。[Slate 适配层](../../../crates/brew-ledger-slate/src/metrics.rs) 每轮采集读取一次原生快照，跨压实 Worker 汇总。仅以固定标签区分缓存结果、条目类型和 GC 资源，不导出键、前缀、事务 ID 或 Worker ID。
 - 本地、内存和 S3 挂载在共享前通过 `with_metrics` 启用[键操作指标](../../../crates/brew-filesystem/src/metrics.rs)。统计完成的原语、包含条件失败在内的错误、纳秒耗时及成功载荷字节。组合调用可能触发多次原语。S3 HTTP 计数包含探测和重试。在独立挂载上用区间差值估算放大，后台维护也可能计入同一窗口。见[性能报告](../../perf/6-ledger.md)。
 
 #### M2.2 · 先定义 Catalog 语义，再设计持久化
@@ -138,19 +140,19 @@ M2.2b 根据已确认的语义设计持久化映射。逐项区分需保存的�
 | 观察结果 | 调用方处理 |
 | --- | --- |
 | `Some(Committed(r))` | 采用原版本 r，不再次发布。 |
-| `Some(Conflict)` | 该尝试已结束。重新读取并改变计划时分配新 ID。 |
-| `None` 或查询失败 | 保留原尝试及相关文件。恢复可用后查询，必要时用相同 ID、条件、载荷和读依赖重试。不能推断回滚。 |
+| `Some(Conflict)` | 该事务已结束。重新读取并改变计划时分配新 ID。 |
+| `None` 或查询失败 | 保留原事务 ID 及相关文件。恢复可用后查询，必要时用相同 ID、条件、载荷和读依赖重试。不能推断回滚。 |
 
 Unix 本地进程测试在下列位置暂停子进程，由父进程终止后重开同一目录。F1 在原生提交前，写集和决议都应缺失。F2 在原生提交后、等待持久化前，测试关闭定时刷盘并检查持久化序号尚未覆盖本次提交。F3 在持久化成功后、返回应答前，必须恢复全部写入和原决议。一般情况下，等待持久化期间崩溃可能发生在存储已生效后，恢复只能看到完整提交或完全未提交。进程终止不覆盖物理掉电。MinIO 单独验证显式接管后的决议恢复。
 
 本地复现命令
 
 ```sh
-cargo test --locked -p brew-ledger-slate --test ledger mixed_attempts_match_memory_and_local_slate
+cargo test --locked -p brew-ledger-slate --test ledger mixed_transactions_match_memory_and_local_slate
 cargo test --locked -p brew-ledger-slate --lib transaction::recovery::crash_boundaries
 ```
 
-**TODO · 决议回收**。当前保留完整尝试记录。确定重试期限、调用方恢复进度和过期尝试的拒绝语义后，再设计清理机制。保持现有 WAL 刷盘和发布锁策略。
+**TODO · 决议回收**。当前保留完整事务记录。确定重试期限、调用方恢复进度和过期事务的拒绝语义后，再设计清理机制。保持现有 WAL 刷盘和发布锁策略。
 
 ### 1.4 独立模式的协议范围
 
@@ -245,7 +247,7 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 
 命名不变量：
 - **20 位零填充提交号**：`wal/<first_commit>` 与 `checkpoints/<commit>` 中提交号统一零填充为 20 位十进制数，使字典序与数值序完全一致。
-- **名称永不复用、不含节点标识**：每个路径名由提交号、`attempt_id`、`FileSeq` 或 `uuidv7` 唯一决定，永不嵌入主机名、进程号或盘符。
+- **名称永不复用、不含节点标识**：每个路径名由提交号、`cas_nonce`、`FileSeq` 或 `uuidv7` 唯一决定，永不嵌入主机名、进程号或盘符。
 - **未来多写者所有者前缀**：多写者并发向同一表创建对象时，对象名携带 `<kind><unit>.<generation>` 归属标识，确保不同写单元或不同代际永不撞名。
 - **相对路径定位**：表条目在 `location` 内以相对路径 `tables/<slug>-<uuidv7>/data` 记录数据目录，打开时相对当前 `location` 解析，保证复制或迁移后的 `location` 完全自包含。
 
@@ -280,7 +282,9 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 | `file_seq_high_water` | 表级 Head 已预留的最大文件号，初始为 0 | 校验租约并以当前值为条件执行 CAS。单独预留只改变 Head 版本和上界，不推进 commit 或 seq。后续写入必须保留最新上界。 |
 | `lease` | 本日志主写者的租约代际号（`LeaseGeneration`） | 接管时单次 CAS 提升 `lease` 立即使全部旧写者后续 CAS 失败并停止；旁路维护/多写者子单元代际存于表状态内 |
 
-每条 Record 携带 `attempt_id`、写者 `lease` generation 及载荷（Cellar Protobuf Actions、Guards、以及所引用每个 Blob 的相对键、长度与 BLAKE3 摘要）。每表 `seq` 高水位、未决 `Prepare` 预留与源位点均存于表状态而非 Head 顶层字段，避免 Head 随分区或事务数膨胀。
+每条 Record 携带 `cas_nonce`、写者 `lease` generation 及载荷（Cellar Protobuf Actions、Guards、以及所引用每个 Blob 的相对键、长度与 BLAKE3 摘要）。每表 `seq` 高水位、未决 `Prepare` 预留与源位点均存于表状态而非 Head 顶层字段，避免 Head 随分区或事务数膨胀。
+
+`cas_nonce` 仅在独立后端标识一次物理条件写，原样重发时保持不变。同一 Cellar 事务的 Prepare 和 Resolve 各自核实写入结果，共用逻辑 `txn_id`。
 
 ### 4.2 完整协议常量表
 
@@ -299,7 +303,7 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 | `T` | 已退役数据文件、Deletion Vector 与 Blob 保留时长 | **1 h**（GC 实际等待 **`T + T/12`** 覆盖跨机时钟率差） |
 | `S` | 副本视图滞后（View Lag）：副本查询必见开始前至少 `S` 已确认的所有提交 | 默认 **1 s**（`S = 0` 为严格线性读），自发出确认 GET 起算 |
 | `G` | Head 确认读超时（`HEAD_CONFIRM_DEADLINE`） | **10 s**，自发出确认 GET 起算 |
-| `Evidence horizon` | Checkpoint 保留已接受 `attempt_id` 证据的时间地平线 | **1 h**（按首次承载该记录的批的存储时间计时） |
+| `Evidence horizon` | Checkpoint 保留已接受 `cas_nonce` 证据的时间地平线 | **1 h**（按首次承载该记录的批的存储时间计时） |
 | `Lease duration` | 写者租约有效期与续约周期 | **30 s**，每 **`1/3`**（**10 s**）续约；写者 Gate 提前 **`1/12`**（**2.5 s**）关闭 |
 | `READ_BACK_WAIT` | 提交结果未知时，写节点阻塞该表目录读等待后台收敛的上限 | **1 min** |
 | `2PC Coordinator deadline` | 跨表 2PC 协调者尝试写入 `commit` 决策的截止时限 | **60 s** |
@@ -337,7 +341,7 @@ sequenceDiagram
         W->>M: state.apply(&commit) & mark committed
         W->>C: Acknowledge SQL COMMIT / source position
     else 412 or transport error (Ambiguous!)
-        W->>S: GET head & resolve attempt_id via PreparedAttempt
+        W->>S: GET head & resolve cas_nonce via PreparedAttempt
         Note over W: Single writer: fenced or resolve/resend<br/>Concurrent writers: check guards/footprints & retry
     end
     W-->>S: Background: seal final batch wal/<first_commit>, stage checkpoints/<commit> (published on next CAS)
@@ -361,21 +365,21 @@ sequenceDiagram
 
 ### 4.5 不确定写（Uncertain Writes）处理协议
 
-任何失败的 Head CAS（**包括 `412 Precondition Failed`**，因为底层 HTTP/对象存储客户端可能在 5xx 后自动重发条件 PUT 导致二次请求自冲突）均具有歧义。每条记录在发送前固定唯一 `attempt_id` 并保留 `PreparedAttempt`（原始字节 + 原条件 ETag `V`）。所有失败 CAS 必须先从 Head 裁决为 **`accepted`**、**`rejected`** 或 **`unresolved`** 三态之一：
+任何失败的 Head CAS（**包括 `412 Precondition Failed`**，因为底层 HTTP/对象存储客户端可能在 5xx 后自动重发条件 PUT 导致二次请求自冲突）均具有歧义。每条记录在发送前固定唯一 `cas_nonce` 并保留 `PreparedAttempt`（原始字节 + 原条件 ETag `V`）。所有失败 CAS 必须先从 Head 裁决为 **`accepted`**、**`rejected`** 或 **`unresolved`** 三态之一：
 
 | 读回 Head 发现的状态 | 裁决结果与必须执行的动作 |
 | --- | --- |
-| `head.commit > n`，且提交 `n + 1`（位于 `window` 或已列批）为本 `attempt_id` | **`accepted`**：提交已落地，应用本地状态并确认 |
-| `head.commit > n`，且提交 `n + 1` 为其他 `attempt_id` | **`rejected`**：本次尝试确定落败，允许重新规划新 attempt |
+| `head.commit > n`，且提交 `n + 1`（位于 `window` 或已列批）为本 `cas_nonce` | **`accepted`**：提交已落地，应用本地状态并确认 |
+| `head.commit > n`，且提交 `n + 1` 为其他 `cas_nonce` | **`rejected`**：本次尝试确定落败，允许重新规划新 attempt |
 | `head.commit == n` 且 ETag 仍为 `V` | **仅允许原样重发（Resend）**同一 `PreparedAttempt`（同字节、同条件 `If-Match: V`）；若不持有 `PreparedAttempt` 则判为 `unresolved`；重发失败同样具歧义，须再次读 Head 裁决 |
 | `head.commit == n` 但 ETag 不为 `V`（例如租约接管提升了 `lease`） | **`rejected`**：版本 `V` 永不再现，原在途请求必被拒绝 |
-| 提交 `n + 1` 已被 `floor` 越过 | 若 `floor` Checkpoint 的 Attempt Evidence 仍含本 `attempt_id` 则 **`accepted`**，否则 **`unresolved`**（绝不判 `rejected`） |
+| 提交 `n + 1` 已被 `floor` 越过 | 若 `floor` Checkpoint 的 Attempt Evidence 仍含本 `cas_nonce` 则 **`accepted`**，否则 **`unresolved`**（绝不判 `rejected`） |
 | Head 不可读（超时或存储错误） | **`unresolved`**：继续稍后重读 Head，期间严禁重发或发送新 attempt |
 
 五条铁律：
 1. **并行幂等重发**：首次 CAS 等待 **2 s** 无应答时，读回 Head 若仍为 `V` 则在保留原请求在途的同时并行重发同一 `PreparedAttempt`（最多 **3 份**并发在途）；读 Head 超过 **5 s** 视为不可读。至多 1 份命中 `V`，其余被存储条件拒绝。
-2. **未确认 `rejected` 前严禁发送新 attempt**：在 Head 不可读、重发失败或状态为 `unresolved` 时发送带新 `attempt_id` 的新尝试，可能导致同一写入被应用两次（违反 I5）。
-3. **Evidence Horizon（1 h）**：Checkpoint 记录各已接受 `attempt_id` 及其首次所在不可变批的存储时间，剔除超过 **1 h** 的旧证据以界定体积；超过地平线后查无记录一律判 `unresolved` 而非 `rejected`，确保任何地平线长度都绝对安全。
+2. **未确认 `rejected` 前严禁发送新 attempt**：在 Head 不可读、重发失败或状态为 `unresolved` 时发送带新 `cas_nonce` 的新尝试，可能导致同一写入被应用两次（违反 I5）。
+3. **Evidence Horizon（1 h）**：Checkpoint 记录各已接受 `cas_nonce` 及其首次所在不可变批的存储时间，剔除超过 **1 h** 的旧证据以界定体积；超过地平线后查无记录一律判 `unresolved` 而非 `rejected`，确保任何地平线长度都绝对安全。
 4. **未知结果后台收敛与 `READ_BACK_WAIT`**：一旦进入 `unresolved`，立即记录 **`commit outcome unknown`** 日志、停止该表新写入、不确认客户端/源位点，并转入后台收敛：若读回显示已接受且代际未变则恢复日志；否则（含仍停留在 `V`）**以新租约代际重新接管并推进 Head**，从而彻底 Fence 任何仍在途的旧 CAS 副本再重放已提交状态。收敛期间，写节点上对该表的目录读最多阻塞 **`READ_BACK_WAIT = 1 min`**（超时报错），防止写者读回旧状态误判未落盘而重复提交。
 5. **不丢数据**：`unresolved` 的尝试从未向客户端或源位点确认，新主节点从 Head 恢复后由源端或客户端核验后重放。
 
@@ -443,16 +447,16 @@ sequenceDiagram
 
 ### 7.2 `brew-txn` 通用协议与双层会话状态机
 
-`TransactionContext` 是会话持有的独立对象。每笔事务由一个 `MetaTransaction` 管理，分配 `TxnId` 和稳定的 `AttemptId`。M1.4 实现 `brew-txn` 的协调逻辑和库级契约，M3.4 将其接入 Session。后台任务可以直接使用库级协议。
+`TransactionContext` 是会话持有的独立对象。每笔事务由一个 `MetaTransaction` 管理，分配一个稳定的 `brew_txn::TxnId`。M1.4 实现 `brew-txn` 的协调逻辑和库级契约，M3.4 将其接入 Session。后台任务可以直接使用库级协议。
 
-- **库级协议**。首次访问时向对应的 `TransactionManager` 请求库内事务，后续按 `DatabaseId` 复用。库内 `Transaction` 的异步提交和回滚消费所有权。事务管理器按原 `AttemptId` 查询决议，可在重启后重新创建。Ledger 仅作为集成测试后端。是否需要通用 DDL 参与者接口留到 M2.2 评估。
+- **库级协议**。首次访问时向对应的 `TransactionManager` 请求库内事务，后续按 `DatabaseId` 复用。库内 `Transaction` 的异步提交和回滚消费所有权。事务管理器按原 `TxnId` 查询决议，可在重启后重新创建。Ledger 仅作为集成测试后端。是否需要通用 DDL 参与者接口留到 M2.2 评估。
 - **写入边界**。可读多个库，不保证跨库一致快照。引擎在产生变更前声明访问模式。第二个持久写库触发整笔回滚。会话临时库不占持久写槽位。库内多表原子性由库内实现保证。
 - **会话状态**。`SessionState` 包含 `Idle`、`InTransaction` 和 `Failed`。自动提交语句单独结束。显式事务中，Engine 接受普通 SQL 后发现解析、绑定、执行错误或取消，应立即中止并清理资源，保留失败状态。仅允许回滚或提交确认，后者必须报告未提交。协议分帧和认证拒绝发生在语句开始前，不改变会话状态。
-- **事务状态**。`TxnState` 从 `Active` 进入 `Committing`，成功进入 `Committed`。回滚经 `Aborting` 进入 `Aborted`。确定的写冲突或约束拒绝从 `Committing` 直接进入 `Aborted`。仅凭写者失去资格无法确认提交遭拒。无法确认的提交进入 `OutcomeUnknown`。丢失应答时保留写库和尝试标识，按原 ID 查询决议。查无决议或查询失败都不能解释为回滚。
+- **事务状态**。`TxnState` 从 `Active` 进入 `Committing`，成功进入 `Committed`。回滚经 `Aborting` 进入 `Aborted`。确定的写冲突或约束拒绝从 `Committing` 直接进入 `Aborted`。仅凭写者失去资格无法确认提交遭拒。无法确认的提交进入 `OutcomeUnknown`。丢失应答时保留写库和事务标识，按原 ID 查询决议。查无决议或查询失败都不能解释为回滚。
 
 **提交与清理**。先提交唯一的持久写库，确认成功后才提交会话临时库。每笔事务至多写一个临时库。只读事务通过回滚释放视图。持久提交确认后，临时提交或清理错误单独报告，不能改写持久决议。跨库没有原子提交保证。
 
-**取消与恢复**。放弃等待不会撤销已经开始的提交。会话保留进行中的操作，调用方须继续等待以完成清理。已提交给存储的操作由后端保证执行或提供决议查询。调用方在开启下一笔事务前保存写库、事务和尝试 ID。进程重启测试通过外部测试文件传递尝试 ID，在新进程重新打开本地 SlateLedger，分别验证成功、冲突和无决议三种结果。M1.4 不提供独立的会话恢复日志。
+**取消与恢复**。放弃等待不会撤销已经开始的提交。会话保留进行中的操作，调用方须继续等待以完成清理。已提交给存储的操作由后端保证执行或提供决议查询。调用方在开启下一笔事务前保存写库和事务 ID。进程重启测试通过外部测试文件传递事务 ID，在新进程重新打开本地 SlateLedger，分别验证成功、冲突和无决议三种结果。M1.4 不提供独立的会话恢复日志。
 
 ## 8. 并发写者与旁路维护协调
 

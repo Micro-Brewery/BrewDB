@@ -1,5 +1,5 @@
-use crate::{Access, Transaction, TransactionManager};
-use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId, ErrorKind, TxnId};
+use crate::{Access, Transaction, TransactionManager, TxnId};
+use brew_common::{BrewError, BrewResult, DatabaseId, ErrorKind};
 use std::{collections::BTreeMap, fmt, pin::Pin};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum TxnState {
     Aborted,
 }
 
-/// Session-owned state. The last transaction's IDs, outcome and cleanup
+/// Session-owned state. The last transaction's ID, outcome and cleanup
 /// diagnostic remain available until the next transaction starts.
 #[derive(Default)]
 pub struct TransactionContext {
@@ -42,7 +42,6 @@ type Completion = Pin<Box<dyn Future<Output = (BrewResult<()>, Option<BrewError>
 
 struct MetaTransaction {
     id: TxnId,
-    attempt: AttemptId,
     explicit: bool,
     state: TxnState,
     databases: BTreeMap<DatabaseId, Box<dyn Transaction>>,
@@ -56,7 +55,6 @@ impl MetaTransaction {
     fn new(explicit: bool) -> Self {
         Self {
             id: TxnId::new_v7(),
-            attempt: AttemptId::new_v7(),
             explicit,
             state: TxnState::Active,
             databases: BTreeMap::new(),
@@ -89,7 +87,7 @@ impl MetaTransaction {
             ));
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = self.databases.entry(id) {
-            entry.insert(manager.begin(self.id, self.attempt).await?);
+            entry.insert(manager.begin(self.id).await?);
         }
         if let Some(slot) = slot {
             *slot = Some(id);
@@ -158,12 +156,18 @@ impl MetaTransaction {
                 ) =>
             {
                 self.state = TxnState::Aborted;
-                Err(err.with_txn_id(self.id).with_attempt_id(self.attempt))
+                let id = self.id.as_u128();
+                if err.metadata().txn_id.is_some_and(|inner| inner != id) {
+                    // Keep the backend identity and diagnostic chain intact.
+                    Err(err.clone().with_txn_id(id).with_source(err))
+                } else {
+                    Err(err.with_txn_id(id))
+                }
             }
             Err(err) => {
                 self.state = TxnState::OutcomeUnknown;
                 Err(
-                    BrewError::commit_outcome_unknown(self.id, Some(self.attempt), err.message())
+                    BrewError::commit_outcome_unknown(self.id.as_u128(), err.message())
                         .with_source(err),
                 )
             }
@@ -183,9 +187,6 @@ impl TransactionContext {
     }
     pub fn txn_id(&self) -> Option<TxnId> {
         self.txn.as_ref().map(|tx| tx.id)
-    }
-    pub fn attempt_id(&self) -> Option<AttemptId> {
-        self.txn.as_ref().map(|tx| tx.attempt)
     }
     pub fn writer_id(&self) -> Option<DatabaseId> {
         self.txn.as_ref()?.writer

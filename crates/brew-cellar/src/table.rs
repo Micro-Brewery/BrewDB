@@ -1,9 +1,10 @@
 //! Stable handle to a Cellar table.
 use crate::catalog::{committed_snapshot, unknown};
 use crate::{
-    CellarCatalog, Commit, CommitNumber, FileSeqRange, Snapshot, TableId, TableIdent, TableMetadata,
+    CellarCatalog, Commit, CommitNumber, FileSeqRange, Snapshot, TableId, TableIdent,
+    TableMetadata, TxnId,
 };
-use brew_common::{AttemptId, BrewError, BrewResult};
+use brew_common::{BrewError, BrewResult};
 use std::{fmt, sync::Arc};
 
 /// An opened table. The name is retained for diagnostics. All operations
@@ -37,19 +38,19 @@ impl Table {
         catalog: Arc<dyn CellarCatalog>,
         ident: TableIdent,
         metadata: TableMetadata,
-        attempt: AttemptId,
+        txn_id: TxnId,
     ) -> BrewResult<Self> {
-        if attempt.is_nil() {
-            return Err(BrewError::invalid_input("nil create attempt"));
+        if txn_id.is_nil() {
+            return Err(BrewError::invalid_input("nil transaction ID"));
         }
         metadata.validate_write()?;
         let id = metadata.table_id();
         if catalog
-            .create_table(ident.clone(), metadata, attempt)
+            .create_table(ident.clone(), metadata, txn_id)
             .await?
             != id
         {
-            return Err(unknown(attempt));
+            return Err(unknown(txn_id));
         }
         Ok(Self { id, ident, catalog })
     }
@@ -83,12 +84,12 @@ impl Table {
     }
 
     pub async fn commit(&self, commit: Commit) -> BrewResult<Snapshot> {
-        if commit.table_id != self.id || commit.attempt_id.is_nil() {
+        if commit.table_id != self.id || commit.txn_id.is_nil() {
             return Err(BrewError::invalid_input("invalid table commit identity"));
         }
-        let (number, attempt) = (commit.number, commit.attempt_id);
+        let (number, txn_id) = (commit.number, commit.txn_id);
         let snapshot = self.catalog.commit(commit).await?;
-        committed_snapshot(snapshot, self.id, number, attempt)
+        committed_snapshot(snapshot, self.id, number, txn_id)
     }
 
     pub async fn reserve_file_seq(&self, count: u64) -> BrewResult<FileSeqRange> {

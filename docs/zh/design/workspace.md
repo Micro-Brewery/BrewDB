@@ -35,7 +35,7 @@
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 1 | `brew-common` | `lib` | 纯 `std` 零外部依赖基座：4 种共享身份与无锁 UUIDv7 原语、`LogicalType` 与逻辑比较/哈希/转换规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许自连接/重复投影同名列）、统一错误体系 `BrewError`/`ErrorKind`（统一 `Fenced`、SQLSTATE 与 BrewTap 映射、错误链）、模块化点分配置框架 `config`（`config_namespace!` / `ConfigField` / `ConfigExtension` / `Extensions` / `ConfigOptions` / `StorageLocation` / `ByteSize` / `Ratio` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、[共享指标](#45-共享指标) | 无 |
+| 1 | `brew-common` | `lib` | 纯 `std` 零外部依赖基座：`DatabaseId`、`QueryId`与无锁 UUIDv7 原语、`LogicalType` 与逻辑比较/哈希/转换规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许自连接/重复投影同名列）、统一错误体系 `BrewError`/`ErrorKind`（统一 `Fenced`、SQLSTATE 与 BrewTap 映射、错误链）、模块化点分配置框架 `config`（`config_namespace!` / `ConfigField` / `ConfigExtension` / `Extensions` / `ConfigOptions` / `StorageLocation` / `ByteSize` / `Ratio` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、[共享指标](#45-共享指标) | 无 |
 | 2 | `brew-vector` | `lib` | 进程内列式内存格式：多形态压缩 `Vector`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、无 Schema 热路径 `Chunk`（仅持 `columns`/`row_count`/`selection`，按需 `validate_against(&brew_common::Schema)`）、`Selection`、缓冲区所有权与 `BufferPin`（`unsafe trait` / 所有权擦除只读借用）、`validate_vector_chunk_size`、规整与切片原语 | `brew-common` |
 | 22 | `brew-filesystem` | `lib` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-common` |
 | 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、`MemoryManagerConfig`、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、`BlockId`、按查询字节固定上限、安全淘汰、仅暴露 `as_bytes(&self) -> &[u8]` 的 `CachedBlockPin`）、`OpenPurpose` / `CachePolicy`、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口，可选 `KegAllocator` 物理分配 | `brew-common`, `brew-filesystem` |
@@ -138,9 +138,9 @@ Layer 0
 
 ### 4.1 强类型稳定 ID、双重编号（`commit` vs `seq`）与局部 ID 归属
 
-所有跨模块、跨快照或持久化传递的标识必须定义为强类型封装（单字段 ID 为零开销 `#[repr(transparent)]` Newtype，复合 ID 为专用结构体），严禁跨接口传递裸整数（`u32`/`u64`/`i64`/`u128`）混用。稳定标识不携带进程内内存地址，不依赖中心自增发号器。`brew-common::id` 采用无锁原子状态 + `thread_local!` 熵源生成 RFC 9562 `UUIDv7`（并对外公开轻量生成原语供上层局部 UUIDv7 ID 复用）。
+除只用于展示的错误诊断字段外，所有跨模块、跨快照或持久化传递的标识必须定义为强类型封装（单字段 ID 为零开销 `#[repr(transparent)]` Newtype，复合 ID 为专用结构体），严禁跨接口传递裸整数（`u32`/`u64`/`i64`/`u128`）混用。稳定标识不携带进程内内存地址，不依赖中心自增发号器。`brew-common::id` 采用无锁原子状态 + `thread_local!` 熵源生成 RFC 9562 `UUIDv7`（并对外公开轻量生成原语供上层局部 UUIDv7 ID 复用）。
 
-- 先核对身份的生命周期和含义，再按依赖关系决定归属。`brew-common` 仅保留 `DatabaseId`、`QueryId`、`TxnId` 和 `AttemptId`。Ledger 的库作用域和事务参与者共享同一个数据库身份。
+- 先核对身份的生命周期和含义，再按依赖关系决定归属。`brew-common` 仅保留 `DatabaseId` 和 `QueryId`。Ledger 的库作用域和事务参与者共享同一个数据库身份。
 - 各领域复用 `define_uuid_v7_id!`。SQL 表、列身份由 Catalog 实施时独立定义，`BrewCatalog` 负责映射到 Cellar。SQL 的 `SchemaId` 和账号的 `UserId` 留待相应模块实施。
 
 | ID 类型 | 归属 Crate | 底层表示 | 作用域与不变量 |
@@ -149,8 +149,9 @@ Layer 0
 | `TableId` | `brew-cellar` | `u128` (UUIDv7) | Cellar 表身份。改名保留，同名重建重新分配。 |
 | `DictId` | `brew-vector` | `u128` (UUIDv7) | 唯一标识一个只追加字典的编码空间。 |
 | `QueryId` | `brew-common` | `u128`（UUIDv7） | 贯穿 Server、Session、Runtime、`system` 实时视图与诊断历史的全局查询标识（兼容 OpenTelemetry TraceID） |
-| `TxnId` | `brew-common` | `u128`（UUIDv7） | 全局唯一事务身份，用于跨表 2PC 路径 `transactions/<id>/{intent,decision}` 与幂等核实；**严禁比较 `TxnId` 判定可见性** |
-| `AttemptId` | `brew-common` | `u128` (UUIDv7) | 标识一次提交尝试，幂等重试与结果核实沿用原 ID。 |
+| `TxnId` | `brew-txn` | `u128` (UUIDv7) | 引擎事务，负责库级协调与恢复 |
+| `TxnId` | `brew-ledger` | `u128` (UUIDv7) | KV 事务，绑定操作和唯一决议 |
+| `TxnId` | `brew-cellar` | `u128` (UUIDv7) | 表或跨表事务，目录按此 ID 核实提交 |
 | `ColumnId` | `brew-cellar` | `u32` | 表内稳定列标识（对齐 Iceberg Field ID），仅在表元数据演进 Schema 时由 `next_column_id` 递增分配；改名与调序保留原 ID，删除后同名重建分配新 ID |
 | `CommitNumber` | `brew-cellar` | `u64` | 单条 Head Log 内稠密单调递增的提交号（`commit`），命名日志状态、批对象、Checkpoint、Floor、不确定写解析与缓存释放 pin（20 位路径格式化扩展归 `brew-cellar`） |
 | `SequenceNumber` | `brew-cellar` | `i64` | 按表独立分配的稀疏单调序列号（`seq`），有效数据行严格要求 `seq > 0`（`is_valid_row_seq()`），空表高水位为 `0`；用于行可见性、删除向量与维护 Cutoff；维护任务不抽取新 `seq` |
@@ -165,7 +166,8 @@ Layer 0
 `BrewError` 由稳定的语义枚举 `ErrorKind`、诊断消息、可选错误链（`source: Option<Arc<dyn Error + Send + Sync>>`）与结构化元信息构成，供引擎状态机、协议层与差分测试共用：
 
 - **语义分类（`ErrorKind`）**：按稳定故障语义归类，覆盖语法错误（`Syntax`）、绑定错误（`Binding`）、类型与转换错误（`Type`）、不支持特性（`Unsupported`）、非法输入（`InvalidInput`）、对象不存在（`NotFound`）、对象已存在（`AlreadyExists`）、约束冲突（`ConstraintViolation`）、写冲突（`WriteConflict`）、租约已被接管（统一命名为 **`Fenced`**，名称 `"FENCED"`，彻底消除 `LeaseFenced` / `"WRITER_FENCED"` 漂移）、提交结果未知（`CommitOutcomeUnknown`）、查询超出保留窗口（`QueryExpired`）、数据对象缺失或不可读（`DataFileMissing` / `DataFileUnreadable`）、底层存储 I/O 错误（`IoError`，保留 `std::io::ErrorKind` 与错误源链）、资源超限（`ResourceExhausted`）、认证与权限拒绝（`Authentication` / `PermissionDenied`）、取消与超时（`Cancelled` / `Timeout`）、存储损坏/Fail-Closed（`Corruption`）以及内部错误（`Internal`）。
-- **确定性协议映射与严格校验**：`ErrorKind` 确定性映射至 5 位 ASCII 字母数字 PostgreSQL `SQLSTATE`（`with_sqlstate` 强制校验格式）与唯一 BrewTap V1 错误码（与 [server.md](server.md) 第 4.3.2 节完全一致）；`Display` 完整输出 `query_id`、`txn_id`、`attempt_id`、`context` 与 `object_key`。
+- **确定性协议映射与严格校验**：`ErrorKind` 确定性映射至 5 位 ASCII 字母数字 PostgreSQL `SQLSTATE`（`with_sqlstate` 强制校验格式）与唯一 BrewTap V1 错误码（与 [server.md](server.md) 第 4.3.2 节完全一致）；`Display` 完整输出 `query_id`、`txn_id`、`context` 与 `object_key`。
+  - 错误元数据的 `txn_id: Option<u128>` 仅用于诊断，按 UUID 展示。跨域包装时通过 `source` 保留下层身份。决议查询使用所属模块的强类型。
 - **状态机与重试语义**：
   - 区分 **Engine 接受前错误**（`ErrorStage::PreEngine`，不将显式事务置为 `Failed`）与 **SQL 事务中止错误**（`ErrorStage::Execution`，显式事务中触发 `InTransaction -> Failed`）。
   - 仅可明确按新快照安全重试的冲突类错误（`WriteConflict` / `Fenced` / `QueryExpired`）标记为可重试；`CommitOutcomeUnknown` 恒不可盲目发起新 attempt（在 Head Log 层须先经 `PreparedAttempt` 从 Head 裁决或由后台收敛），严禁伪报已回滚。

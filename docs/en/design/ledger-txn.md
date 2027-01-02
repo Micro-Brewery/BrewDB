@@ -34,13 +34,15 @@ In standalone mode, both data files and metadata reside together in the target `
 
 `brew-cellar` defines `CellarCatalog` for namespace and table creation, listing, loading, rename and removal, versioned views, expected-version checks, committing changes and resolving uncertain writes. Clients submit logical changes without ETags or Head paths. Both implementations share Action semantics, deterministic replay, conflict rules and snapshot visibility. Cross-table writes are atomic. Cross-table snapshot isolation is outside the guarantee.
 
-The M2.1c [CellarCatalog contract](cellar.md#catalog-contract) provides one decision for a group of table commits within one catalog. Resolve names at open and use stable IDs thereafter. The Catalog must retain history to load specific commits. A table commit number cannot be converted to a Ledger Revision. In managed mode, `BrewCatalog` in `brew-catalog` adapts the database transaction protocol. For the same attempt, map Cellar’s `CommitStatus::Committed` and `Aborted` to `Some(Decision::Committed)` and `Some(Decision::Aborted)` respectively. Map `Unknown` to `None` and propagate lookup errors separately. Standalone resolution stays inside Cellar.
+The M2.1c [CellarCatalog contract](cellar.md#catalog-contract) provides one decision for a group of table commits within one catalog. Resolve names at open and use stable IDs thereafter. The Catalog must retain history to load specific commits. A table commit number cannot be converted to a Ledger Revision. In managed mode, `BrewCatalog` in `brew-catalog` adapts the database transaction protocol. For the same transaction, map Cellar’s `CommitStatus::Committed` and `Aborted` to `Some(Decision::Committed)` and `Some(Decision::Aborted)` respectively. Map `Unknown` to `None` and propagate lookup errors separately. Standalone resolution stays inside Cellar.
+
+Engine, Cellar and Ledger each own an unordered `TxnId`. For a one-to-one commit the adapter can explicitly reconstruct the destination ID from the same UUID. Independent subtransactions require distinct IDs and a recoverable mapping. SlateLedger v1 decision keys retain the prefix `0x01` and the original 16 UUID bytes. Resolve outstanding pre-upgrade transactions with the original attempt UUID.
 
 ### 1.3 Managed commits and recovery
 
-1. Write immutable files and confirm readability. Submit stable table IDs, expected versions, attempt ID, Actions and new file references.
+1. Write immutable files and confirm readability. Submit stable table IDs, expected versions, transaction ID, Actions and new file references.
 2. `BrewCatalog` in `brew-catalog` maps the changes to Ledger. For DDL spanning directory and table state or multi-table writes, validate all preconditions and publish atomically. Conflicts must leave no partial changes. Acknowledge only after a durable decision.
-3. On a lost reply, resolve the original attempt ID. Preserve candidate references while undecided, without issuing a fresh logical commit or collecting files early. Restore the directory, snapshots and decisions from Ledger on restart. Fail on unavailability without falling back to an object Head.
+3. On a lost reply, resolve the original transaction ID. Preserve candidate references while undecided, without issuing a fresh logical commit or collecting files early. Restore the directory, snapshots and decisions from Ledger on restart. Fail on unavailability without falling back to an object Head.
 4. Each table has one write authority at a time. Managed writes create no parallel Head Log. Changing modes requires explicit migration, fencing previous writers and checking versions and reachable files. Online migration is outside the initial scope.
 
 The embedded backend uses SlateDB. Distributed deployment remains open. Test identical operation sequences against both implementations, concurrent version conflicts, lost acknowledgements, restart, rollback, multi-table atomicity and absence of dual writes. Store C1–C9 alone cannot validate managed operation.
@@ -49,7 +51,7 @@ The embedded backend uses SlateDB. Distributed deployment remains open. Test ide
 
 Asynchronous methods on `Arc<dyn Ledger>` return a boxed `Send` future borrowing the implementation and its inputs. This costs one allocation per call for the current in-memory backend. The contract depends only on `brew-common` and exposes no executor or storage types. Await operations outside compute workers. `MemoryLedger` does synchronous work under its mutex in one poll without suspending. Contention can block the polling thread.
 
-An unpolled commit has no effect. After polling, cancellation, timeout or lost replies may leave the outcome unknown. Keep all operations and file references. Query the original AttemptId first. If unresolved, retry only with that ID and identical operations. Never infer rollback or release files.
+An unpolled commit has no effect. After polling, cancellation, timeout or lost replies may leave the outcome unknown. Keep all operations and file references. Query the original TxnId first. If unresolved, retry only with that ID and identical operations. Never infer rollback or release files.
 
 Successful publications strictly increase the revision, possibly with gaps. A persistent ledger must never reuse a revision after restart. Use the backend’s MVCC for active views. Cellar owns durable business history and time travel.
 
@@ -57,11 +59,11 @@ The [Ledger contract](../../../crates/brew-ledger/src/lib.rs) isolates system an
 
 Use `LedgerRead` for point reads and scans. Live reads see the latest state. Call `Ledger::snapshot()` before the first page and retain that view for all pages. An initially empty view stays empty. There is no arbitrary historical lookup by revision. Scan one namespace in byte order with a positive limit. Empty prefixes match all keys. Only return an exclusive continuation if more visible entries exist. Live scans reject continuations. Keep staged changes stable across transaction pages.
 
-A short `LedgerTransaction` from `Ledger::begin(attempt)` reads its starting snapshot plus staged changes. Staged records have no revision. Synchronous `apply` stages one operation per key. `Put` and `Check` require absence for `None` or the exact revision for `Some`. `Delete` requires an exact revision. Reject commits after staging errors or without mutations. Rollback and abandonment record no decision.
+A short `LedgerTransaction` from `Ledger::begin(txn_id)` reads its starting snapshot plus staged changes. Staged records have no revision. Synchronous `apply` stages one operation per key. `Put` and `Check` require absence for `None` or the exact revision for `Some`. `Delete` requires an exact revision. Reject commits after staging errors or without mutations. Rollback and abandonment record no decision.
 
-Validate all conditions atomically at commit. Any change since begin to a read or written key or the entire scanned namespace prefix conflicts, including missing reads, phantoms across pages and insertions followed by deletion. Bind the attempt ID to sorted operations with conditions and payloads, the read key set and namespace-prefix set. Implicit reads bind neither results nor starting revision. Use explicit Check to bind a required version. Match recorded decisions before conflict validation. Reject changed intent and return the original outcome on identical retries. Publish mutations and decision together on success. Record only intent and terminal Conflict on conflict.
+Validate all conditions atomically at commit. Any change since begin to a read or written key or the entire scanned namespace prefix conflicts, including missing reads, phantoms across pages and insertions followed by deletion. Bind the transaction ID to sorted operations with conditions and payloads, the read key set and namespace-prefix set. Implicit reads bind neither results nor starting revision. Use explicit Check to bind a required version. Match recorded decisions before conflict validation. Reject changed intent and return the original outcome on identical retries. Publish mutations and decision together on success. Record only intent and terminal Conflict on conflict.
 
-[`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs) creates independent volatile instances. Views share an ordered index. The first write to a shared index copies keys and record pointers. Old views release their index on drop. Deletion revisions only protect active transactions against insert-delete races. For idempotency the ledger retains intents including payloads and terminal decisions including conflicts for its lifetime. This memory grows with attempts. [Contract tests](../../../crates/brew-ledger/tests/contract.rs) exercise the public implementation.
+[`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs) creates independent volatile instances. Views share an ordered index. The first write to a shared index copies keys and record pointers. Old views release their index on drop. Deletion revisions only protect active transactions against insert-delete races. For idempotency the ledger retains intents including payloads and terminal decisions including conflicts for its lifetime. This memory grows with the number of transactions. [Contract tests](../../../crates/brew-ledger/tests/contract.rs) exercise the public implementation.
 
 Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 uses SlateDB and covers format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 verifies atomic publication and decision recovery.
 
@@ -70,7 +72,7 @@ Persistent backends must durably record decisions and any changes before acknowl
 At this stage `brew-ledger-slate` provides a [local integration test](../../../crates/brew-ledger-slate/tests/slate_contract.rs) only. Run `cargo test -p brew-ledger-slate --test slate_contract`. It uses Rust 1.91, SlateDB 0.19.0 and object_store 0.14.2's `LocalFileSystem` with `with_fsync(true)`, periodic flushing disabled and GC off. Engine integration with a persistent Ledger remains pending.
 
 - A single `SerializableSnapshot` transaction writes a sample record and decision. Default reads see them after commit, while `DurabilityLevel::Remote` hides both before the explicit flush. The writer calls `flush`, waits for `await_durable()`, verifies a shared commit sequence and exits without closing the database. Another process reopens it and checks both payloads and the original sequence. This exercises process exit. Power loss and mapping SlateDB sequences to Ledger revisions require separate validation.
-- After a missing point read, an empty prefix scan or a scan stopped at its first record, a concurrent insertion in the corresponding range must cause a conflict. A transaction reading an unrelated prefix can still commit. The adapter must address durable conflict decisions, retries with the same AttemptId and limiting public reads to durable data.
+- After a missing point read, an empty prefix scan or a scan stopped at its first record, a concurrent insertion in the corresponding range must cause a conflict. A transaction reading an unrelated prefix can still commit. The adapter must address durable conflict decisions, retries with the same TxnId and limiting public reads to durable data.
 - The native object_store local backend lacks conditional overwrite (If-Match). The native probe disables GC. Production uses BrewDB mounts with conditional writes as described in M1.2c-3b.
 
 **Storage adapter boundary.** BrewDB uses `brew_filesystem::FileSystem` for both local directories and object storage. The host resolves the mount in its storage scope and passes an `Arc<dyn FileSystem>` to the persistent Ledger backend. Only the private `SlateFileSystem` in `brew-ledger-slate` implements Arrow’s `ObjectStore` for SlateDB and forwards requests to that mount. The generic Ledger and filesystem APIs expose no Arrow types. The S3 backend currently uses the `object_store` SDK internally and can replace its SDK and HTTP client independently.
@@ -81,9 +83,9 @@ The adapter must confine keys to the Ledger prefix and preserve version conditio
 
 The host supplies a scoped mount and a dedicated nonempty prefix to [SlateLedger](../../../crates/brew-ledger-slate/src/lib.rs) on a Tokio runtime. `create` requires an empty prefix, conditionally creates `IDENTITY` and persists the same identity inside `db/`. `open` verifies the format, manifest and internal identity. Interrupted initialization requires explicit recovery. Use one active writer per prefix and call `close` before handoff. Engine integration is pending. Power-loss recovery needs separate testing.
 
-The [codec](../../../crates/brew-ledger-slate/src/codec.rs) separates internal metadata, attempts, system keys and database keys with byte tags. Database keys include a fixed-width database ID and preserve application byte ordering. Encoded keys are limited to 65535 bytes. Records and successful decisions use the native SlateDB commit sequence as their Revision. Every successful transaction writes the latest success marker. Only this blind marker write uses `unmark_write` to avoid unrelated conflicts. An absent marker denotes no successful commit. A conflict persists only a terminal decision and leaves the Revision unchanged. Decisions retain canonical operations, payloads and read dependencies, so storage grows with attempts.
+The [codec](../../../crates/brew-ledger-slate/src/codec.rs) separates internal metadata, decisions, system keys and database keys with byte tags. Database keys include a fixed-width database ID and preserve application byte ordering. Encoded keys are limited to 65535 bytes. Records and successful decisions use the native SlateDB commit sequence as their Revision. Every successful transaction writes the latest success marker. Only this blind marker write uses `unmark_write` to avoid unrelated conflicts. An absent marker denotes no successful commit. A conflict persists only a terminal decision and leaves the Revision unchanged. Decisions retain canonical operations, payloads and read dependencies, so storage grows with the number of transactions.
 
-[Transactions](../../../crates/brew-ledger-slate/src/transaction.rs) use `SerializableSnapshot` and native MVCC. Pagination registers the entire prefix range. Concurrent publishers share a barrier through `await_durable` and use SlateDB’s periodic group flush. New views briefly take exclusive access to pin their sequence and may wait for outstanding flushes. Existing snapshots remain readable. Once polled, the background commit survives cancellation of the caller. Uncertain durability blocks new views until reopening and resolving the original AttemptId. Concurrent retries resolve the winning decision.
+[Transactions](../../../crates/brew-ledger-slate/src/transaction.rs) use `SerializableSnapshot` and native MVCC. Pagination registers the entire prefix range. Concurrent publishers share a barrier through `await_durable` and use SlateDB’s periodic group flush. New views briefly take exclusive access to pin their sequence and may wait for outstanding flushes. Existing snapshots remain readable. Once polled, the background commit survives cancellation of the caller. Uncertain durability blocks new views until reopening and resolving the original TxnId. Concurrent retries resolve the winning decision.
 
 The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays private to the backend. Blocking directory operations run on Tokio blocking threads. Multipart uploads buffer parts until publication, increasing memory use for large objects. Resource admission and performance remain under evaluation.
 
@@ -94,7 +96,7 @@ The [filesystem adapter](../../../crates/brew-ledger-slate/src/fs.rs) stays priv
 - Local mounts with `PREFIX_LOCK` try to lock the directory inode exclusively on a blocking thread. Contention fails immediately, even for `takeover`. Never move or replace the directory externally or mix mount mechanisms. Process exit releases the lock. `ExpectCurrent` checks the SlateDB manifest writer epoch.
 - Object backends publish `OWNER` by conditional create or CAS. It records a format version, reserved SlateDB writer epoch, free/active/initializing state and unique token to prevent repeated content-derived ETags. Incomplete initialization blocks opening and takeover. Clean close shuts down the database before conditionally releasing the original ETag and retaining the epoch. There is no timeout or heartbeat. Process exit, lost close acknowledgement and dropping a handle do not prove release.
 - Invoke `SlateLedger::takeover(fs, prefix)` explicitly for recovery. Reserve one more than the larger of the stored reservation and manifest epoch. SlateDB uses `AssignIfGreater` to fence the previous writer and WAL. A stalled opener cannot retry with a higher epoch. Stop all older writers before migrating legacy object stores without OWNER. Never run mixed versions. Corrupt OWNER or incomplete initialization needs manual recovery. Never delete control objects to unlock a store.
-- OWNER coordinates opening and releasing the prefix. The last ownership check is part of connection setup. Reserving OWNER does not complete the handoff. A previous writer can still confirm a durable transaction before SlateDB fences its epoch and WAL. The successor must recover that transaction and decision. Treat takeover as successful only after the new handle returns. Resolve uncertain commits on the successor by original AttemptId.
+- OWNER coordinates opening and releasing the prefix. The last ownership check is part of connection setup. Reserving OWNER does not complete the handoff. A previous writer can still confirm a durable transaction before SlateDB fences its epoch and WAL. The successor must recover that transaction and decision. Treat takeover as successful only after the new handle returns. Resolve uncertain commits on the successor by original TxnId.
 - Normal reads, scans, transaction operations and commits do not fetch OWNER. They inspect local Ledger state and SlateDB's native close notification. SlateDB refreshes the writer manifest in the background (default interval one second) and can detect a fence during WAL publication. No additional heartbeat runs. A new mutation must pass native fencing and durable confirmation. An existing decision can be replayed without a new mutation.
 - The old instance can serve stale metadata, including a missing decision, until it observes the fence. This window has no guaranteed upper bound during a pause or network failure. Route clients away from the old instance before relying on the replacement. Once closure is observed, reject new reads even on pinned views and transaction-local data. In-flight calls can overlap the handoff.
 
@@ -133,24 +135,24 @@ M2.2b derives persistence from the approved semantics. Separate durable facts fr
 
 #### M1.3 · Conditional transactions and decision recovery
 
-The [SlateLedger commit path](../../../crates/brew-ledger-slate/src/transaction.rs) writes the mutations, latest successful revision marker and success decision in one native transaction. On a failed condition or native conflict, discard the data transaction before conditionally recording rejection in a separate transaction. If a competing publisher records the attempt first, wait for publication and compare the original intent. Only a successful data commit advances the Ledger revision.
+The [SlateLedger commit path](../../../crates/brew-ledger-slate/src/transaction.rs) writes the mutations, latest successful revision marker and success decision in one native transaction. On a failed condition or native conflict, discard the data transaction before conditionally recording rejection in a separate transaction. If a competing publisher records the decision first, wait for publication and compare the original intent. Only a successful data commit advances the Ledger revision.
 
 | Observation | Caller action |
 | --- | --- |
 | `Some(Committed(r))` | Use the original revision r without publishing again. |
-| `Some(Conflict)` | The attempt is terminal. Use a fresh ID for a revised plan after rereading. |
-| `None` or lookup error | Retain the attempt and referenced files. Query again after recovery. If necessary, retry with identical ID, conditions, payloads and read dependencies. Never infer rollback. |
+| `Some(Conflict)` | The transaction is terminal. Use a fresh ID for a revised plan after rereading. |
+| `None` or lookup error | Retain the transaction ID and referenced files. Query again after recovery. If necessary, retry with identical ID, conditions, payloads and read dependencies. Never infer rollback. |
 
 Local Unix process tests pause a child at three boundaries before the parent kills it and reopens the directory. F1 precedes native commit and must leave both mutations and decision absent. F2 follows native commit before the durability wait. The test disables periodic flushing and checks that the durable sequence is still below the commit sequence. F3 follows durable confirmation before the reply and must recover all mutations and the original decision. In general a crash during the wait may occur after persistence. Recovery allows only a complete commit or no commit. Process termination does not simulate physical power loss. MinIO separately exercises decision recovery across explicit takeover.
 
 Local verification on Unix
 
 ```sh
-cargo test --locked -p brew-ledger-slate --test ledger mixed_attempts_match_memory_and_local_slate
+cargo test --locked -p brew-ledger-slate --test ledger mixed_transactions_match_memory_and_local_slate
 cargo test --locked -p brew-ledger-slate --lib transaction::recovery::crash_boundaries
 ```
 
-**TODO · Decision retention**. Keep complete attempt records until retry deadlines, caller recovery progress and rejection of expired attempts are defined. Keep WAL flushing and publication locking unchanged.
+**TODO · Decision retention**. Keep complete transaction records until retry deadlines, caller recovery progress and rejection of expired attempts are defined. Keep WAL flushing and publication locking unchanged.
 
 ### 1.4 Standalone protocol scope
 
@@ -245,7 +247,7 @@ All databases and tables live under `<location>/cellar/v1/` using prefix-isolate
 
 Naming invariants:
 - **20-digit zero-padded commit numbers:** Commit numbers in `wal/<first_commit>` and `checkpoints/<commit>` are zero-padded to 20 digits so lexical order equals numeric order.
-- **Non-repeating, host-agnostic names:** Object keys derive from commit numbers, `attempt_id`, `FileSeq`, or `uuidv7` and never embed hostnames, PIDs, or local paths.
+- **Non-repeating, host-agnostic names:** Object keys derive from commit numbers, `cas_nonce`, `FileSeq`, or `uuidv7` and never embed hostnames, PIDs, or local paths.
 - **Future owner prefix for concurrent writers:** When multiple write units create objects concurrently on one table, names include `<kind><unit>.<generation>` so distinct units or generations never collide.
 - **Relative placement path:** Tables inside `location` store `tables/<slug>-<uuidv7>/data` relative to `location` and resolve against the open URL so copied or relocated storage remains self-contained.
 
@@ -280,7 +282,9 @@ Naming invariants:
 | `file_seq_high_water` | Largest reserved file number on a table Head, initially zero | Fence by lease and CAS against the previous value. A reservation alone changes the Head version and bound without advancing commit or seq. Subsequent writes preserve the latest bound. |
 | `lease` | Generation (`LeaseGeneration`) of the primary writer lease | One takeover CAS bumps `lease` and fences every stale writer immediately; maintenance/concurrent-writer unit generations live in table state |
 
-Each record carries `attempt_id`, the writer's `lease` generation, and its payload (Cellar Protobuf Actions, Guards, and the relative key, length, and BLAKE3 digest of every referenced blob). Per-table `seq` high-water marks, unresolved `Prepare` reservations, and source positions live in table state rather than top-level Head fields so the Head does not grow with partitions or transactions.
+Each record carries `cas_nonce`, the writer's `lease` generation, and its payload (Cellar Protobuf Actions, Guards, and the relative key, length, and BLAKE3 digest of every referenced blob). Per-table `seq` high-water marks, unresolved `Prepare` reservations, and source positions live in table state rather than top-level Head fields so the Head does not grow with partitions or transactions.
+
+The standalone backend uses a private `cas_nonce` for each physical conditional write and keeps it stable on identical resends. Prepare and Resolve share a logical Cellar `txn_id` but require separate evidence of publication.
 
 ### 4.2 Complete protocol constants
 
@@ -299,7 +303,7 @@ All values below are internal protocol constants (not user-facing tuning knobs):
 | `T` | Retention of retired data files, Deletion Vectors, and blobs | **1 h** (GC waits **`T + T/12`** to cover clock-rate drift) |
 | `S` | Replica view lag: replica queries observe every commit acknowledged at least `S` earlier | Default **1 s** (`S = 0` for strict linearizable reads), counted from confirming GET's send time |
 | `G` | Head-read deadline (`HEAD_CONFIRM_DEADLINE`) | **10 s**, counted from confirming GET's send time |
-| `Evidence horizon` | Retention of accepted `attempt_id`s in Checkpoints | **1 h** (measured on store time of the batch that first carried the record) |
+| `Evidence horizon` | Retention of accepted `cas_nonce`s in Checkpoints | **1 h** (measured on store time of the batch that first carried the record) |
 | `Lease duration` | Writer lease duration and renewal cadence | **30 s**, renewed every **`1/3`** (**10 s**); writer gate closes **`1/12`** (**2.5 s**) early |
 | `READ_BACK_WAIT` | Maximum time catalog reads on the writing node block awaiting unknown-outcome resolution | **1 min** |
 | `2PC Coordinator deadline` | Coordinator retry deadline to record a cross-table `commit` decision | **60 s** |
@@ -337,7 +341,7 @@ sequenceDiagram
         W->>M: state.apply(&commit) & mark committed
         W->>C: Acknowledge SQL COMMIT / source position
     else 412 or transport error (Ambiguous!)
-        W->>S: GET head & resolve attempt_id via PreparedAttempt
+        W->>S: GET head & resolve cas_nonce via PreparedAttempt
         Note over W: Single writer: fenced or resolve/resend<br/>Concurrent writers: check guards/footprints & retry
     end
     W-->>S: Background: seal final batch wal/<first_commit>, stage checkpoints/<commit> (published on next CAS)
@@ -361,21 +365,21 @@ Every record above `floor` that is no longer inline in `window` must exist in an
 
 ### 4.5 Uncertain writes protocol
 
-Every failed Head CAS—**including `412 Precondition Failed`** (since HTTP/object-store clients may retry after 5xx and fail their own precondition)—is ambiguous. Every record fixes a unique `attempt_id` before sending and retains its `PreparedAttempt` (exact encoded bytes + original condition `V`). Every failed CAS must resolve from the Head to **`accepted`**, **`rejected`**, or **`unresolved`**:
+Every failed Head CAS—**including `412 Precondition Failed`** (since HTTP/object-store clients may retry after 5xx and fail their own precondition)—is ambiguous. Every record fixes a unique `cas_nonce` before sending and retains its `PreparedAttempt` (exact encoded bytes + original condition `V`). Every failed CAS must resolve from the Head to **`accepted`**, **`rejected`**, or **`unresolved`**:
 
 | Head observed on read-back | Resolution and mandatory action |
 | --- | --- |
-| `head.commit > n`, and commit `n + 1` (in `window` or a listed batch) matches our `attempt_id` | **`accepted`:** Commit landed; apply locally and acknowledge |
-| `head.commit > n`, and commit `n + 1` holds another `attempt_id` | **`rejected`:** Attempt definitely lost; safe to re-plan a new attempt |
+| `head.commit > n`, and commit `n + 1` (in `window` or a listed batch) matches our `cas_nonce` | **`accepted`:** Commit landed; apply locally and acknowledge |
+| `head.commit > n`, and commit `n + 1` holds another `cas_nonce` | **`rejected`:** Attempt definitely lost; safe to re-plan a new attempt |
 | `head.commit == n` and ETag is still `V` | **Idempotent Resend only** using the exact `PreparedAttempt` (same bytes, same `If-Match: V`); if `PreparedAttempt` is absent, treat as `unresolved`; a failed resend is equally ambiguous and resolves from the Head again |
 | `head.commit == n` with ETag different from `V` (e.g., takeover raised `lease`) | **`rejected`:** Version `V` can never hold again |
-| Commit `n + 1` is below `floor` | **`accepted`** if the `floor` Checkpoint's Attempt Evidence still names our `attempt_id`, else **`unresolved`** (never `rejected`) |
+| Commit `n + 1` is below `floor` | **`accepted`** if the `floor` Checkpoint's Attempt Evidence still names our `cas_nonce`, else **`unresolved`** (never `rejected`) |
 | Head unreadable (timeout or store error) | **`unresolved`:** Retry reading the Head later; never resend or send a new attempt meanwhile |
 
 Five invariants:
 1. **Parallel idempotent resend:** If an initial CAS has no answer after **2 s**, read the Head and while it remains at `V`, resend the identical `PreparedAttempt` alongside the first in-flight copy, up to **3 concurrent copies**; a Head GET unanswered after **5 s** counts as unreadable. At most one copy lands on `V`.
-2. **Never send a new attempt before confirmed `rejected`:** Issuing a new `attempt_id` while the Head is unreadable, after a failed resend, or while `unresolved` can apply an acknowledged write twice (violating I5).
-3. **Evidence Horizon (1 h):** Checkpoints retain accepted `attempt_id`s with the store timestamp of the immutable batch that first carried them, pruning entries older than **1 h** to bound checkpoint size. Beyond the horizon, absent evidence resolves to `unresolved` (never `rejected`), making any horizon safe.
+2. **Never send a new attempt before confirmed `rejected`:** Issuing a new `cas_nonce` while the Head is unreadable, after a failed resend, or while `unresolved` can apply an acknowledged write twice (violating I5).
+3. **Evidence Horizon (1 h):** Checkpoints retain accepted `cas_nonce`s with the store timestamp of the immutable batch that first carried them, pruning entries older than **1 h** to bound checkpoint size. Beyond the horizon, absent evidence resolves to `unresolved` (never `rejected`), making any horizon safe.
 4. **Background convergence and `READ_BACK_WAIT`:** While `unresolved`, log **`commit outcome unknown`**, stop accepting new writes on that table, withhold client/source acknowledgement, and converge in the background: if read-back confirms acceptance at the same commit and generation, resume cleanly; otherwise (including still at `V`) **reopen and take over the log at a new lease generation**, fencing any in-flight copy of the attempt before replaying committed state. Meanwhile, catalog reads on the writing node block for up to **`READ_BACK_WAIT = 1 min`** (failing on timeout) so no caller reads stale state and blindly retries a landed commit.
 5. **Zero data loss:** Because an `unresolved` attempt was never acknowledged, a takeover owner resumes cleanly from committed state and replays remaining source/client work.
 
@@ -443,16 +447,16 @@ Core invariants:
 
 ### 7.2 `brew-txn` generic traits and two-layer session state machine
 
-A session owns a separate `TransactionContext`. One `MetaTransaction` manages each transaction with a `TxnId` and stable `AttemptId`. M1.4 implements the `brew-txn` contract. M3.4 integrates Session. Background work can use the database protocol directly.
+A session owns a separate `TransactionContext`. One `MetaTransaction` manages each transaction with one stable `brew_txn::TxnId`. M1.4 implements the `brew-txn` contract. M3.4 integrates Session. Background work can use the database protocol directly.
 
-- **Database protocol**. Open a transaction on first access through its `TransactionManager` and reuse it by `DatabaseId`. Async commit and rollback consume the database `Transaction`. A recreated manager can resolve the original `AttemptId` after restart. Ledger is an integration test backend only. Evaluate generic DDL participation in M2.2.
+- **Database protocol**. Open a transaction on first access through its `TransactionManager` and reuse it by `DatabaseId`. Async commit and rollback consume the database `Transaction`. A recreated manager can resolve the original `TxnId` after restart. Ledger is an integration test backend only. Evaluate generic DDL participation in M2.2.
 - **Write boundary**. Multiple databases may be read without a shared cross-database snapshot. Engine declares access before mutation. A second persistent writer triggers full rollback. Session temporary writes do not occupy the persistent slot. Database implementations own atomic multi-table writes.
 - **Session state**. `SessionState` covers `Idle`, `InTransaction` and `Failed`. Autocommit ends each statement. In an explicit transaction, parsing, binding, execution errors or cancellation after Engine accepts SQL trigger immediate abort and cleanup. Keep the failed state until rollback or commit acknowledgement. The latter must report that nothing committed. Framing and authentication failures before statement admission leave session state unchanged.
-- **Transaction state**. `TxnState` moves from `Active` to `Committing` and then `Committed` on success. Rollback passes through `Aborting` to `Aborted`. A definitive write conflict or constraint rejection moves directly from `Committing` to `Aborted`. Fencing alone cannot establish rejection. An uncertain commit enters `OutcomeUnknown`. Retain the writer and attempt identity after a lost reply and resolve by original ID. Missing decisions and lookup errors never establish rollback.
+- **Transaction state**. `TxnState` moves from `Active` to `Committing` and then `Committed` on success. Rollback passes through `Aborting` to `Aborted`. A definitive write conflict or constraint rejection moves directly from `Committing` to `Aborted`. Fencing alone cannot establish rejection. An uncertain commit enters `OutcomeUnknown`. Retain the writer and transaction identity after a lost reply and resolve by original ID. Missing decisions and lookup errors never establish rollback.
 
 **Commit and cleanup**. Commit the sole persistent writer before publishing session temporary changes. At most one temporary database may be written. Roll back read handles to release their views. Report temporary or cleanup failures separately after a confirmed persistent commit. There is no atomic commit across databases.
 
-**Cancellation and recovery**. Dropping the waiter does not undo a commit in progress. The session keeps pending work and the caller must resume waiting to finish cleanup. Once submitted, the backend must complete the operation or support decision lookup. Save writer, transaction and attempt IDs before starting another transaction. The restart test passes attempt IDs through an external test file and opens local SlateLedger in another process to distinguish success, conflict and no decision. M1.4 does not add a session recovery log.
+**Cancellation and recovery**. Dropping the waiter does not undo a commit in progress. The session keeps pending work and the caller must resume waiting to finish cleanup. Once submitted, the backend must complete the operation or support decision lookup. Save writer and transaction IDs before starting another transaction. The restart test passes transaction IDs through an external test file and opens local SlateLedger in another process to distinguish success, conflict and no decision. M1.4 does not add a session recovery log.
 
 ## 8. Concurrent writers and maintenance beside the writer
 

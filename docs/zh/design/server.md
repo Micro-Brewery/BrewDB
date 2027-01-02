@@ -172,7 +172,7 @@ pub struct SessionState {
 | **单表事务** | 完整 ACID + 读己之写 + **读依赖写可串行化（不变量 I12）**；单表变更折叠为 1 条原子 Head Log 记录，单次 Head CAS 严格定序 | 读依赖写冲突按 `dml_conflict_max_retries` 自动重试（仅自动提交且无不可重放副作用），否则返回 `WriteConflict` |
 | **跨表事务（`BEGIN ... COMMIT`）** | 经 `transactions/<id>/{intent,decision}` 2PC 保证**写侧原子提交（全有或全无，不变量 I6）**；**明确不提供跨表原子快照隔离（No cross-table atomic snapshot isolation）** | 并发读者可能短暂看到表 A 已 `Resolve` 而表 B 仍为旧版；严禁在任何 API 注释或错误文案中承诺跨表快照隔离；仍维持单持久写库 / 多库只读边界 |
 | **批量 API vs 显式 SQL 事务** | BrewTap 结构化批量流单次请求固定对应**一笔独立原子事务**，不跨请求加入显式 `BEGIN` 事务；普通 SQL 会话可跨多条请求共享显式事务 | 显式事务下任一已受理 SQL（含 `COPY TO`）失败或取消即进入 `Failed`，拒绝后续普通 SQL 直至 `ROLLBACK` 或 `COMMIT`（后者明确回报未提交） |
-| **提交结果未知（`CommitOutcomeUnknown`）** | 当 Head CAS 遇存储超时/断连陷入 `unresolved`，或跨表 2PC 读回 `decision` 时 `intent` 已消失，**严禁伪报已回滚或静默重发新 attempt** | 返回结构化错误：`ErrorKind::CommitOutcomeUnknown`（`retryable = false`），必须附带 **`txn_id`**、受影响 `table_ids`、`attempt_id` 与核查指引；写节点对受影响表目录读最多阻塞 **`READ_BACK_WAIT = 1 min`** 并在后台经新租约代际接管收敛，客户端必须通过业务主键/幂等查询核实后再决定是否重试 |
+| **提交结果未知（`CommitOutcomeUnknown`）** | 当 Head CAS 遇存储超时/断连陷入 `unresolved`，或跨表 2PC 读回 `decision` 时 `intent` 已消失，**严禁伪报已回滚或静默重发新 attempt** | 返回结构化错误：`ErrorKind::CommitOutcomeUnknown`（`retryable = false`），必须附带 **`txn_id`**、受影响 `table_ids` 与核查指引；写节点对受影响表目录读最多阻塞 **`READ_BACK_WAIT = 1 min`** 并在后台经新租约代际接管收敛，客户端必须通过业务主键/幂等查询核实后再决定是否重试 |
 
 协议的 `table_ids` 由事务参与者提供。通用错误通过上下文携带诊断信息，协议层不得从错误文本解析身份。
 
@@ -229,7 +229,7 @@ pub struct SessionState {
 | `0x0023` / `0x0024` | `Execute` / `ClosePrepared` | C→S | 复用 `stmt_id`（携带绑定参数与可选流式 `InputBatch` 标记）或释放预备语句 |
 | `0x0030` / `0x0031` | `InputBatch` / `InputEnd` | C→S | 批量写入/流式摄取列式数据帧（直通 `brew-exec` 写算子与 Cellar 写路径）；`InputEnd` 标记输入结束进入提交 |
 | `0x0040` / `0x0041` | `ResultMeta` / `DataBatch` | S→C | 输出 `Schema` + 确认后的 `query_id`；流式列式结果批次（单块大小上限 `brewtap_max_chunk_bytes`） |
-| `0x0042` / `0x0043` | `CommandComplete` / `ErrorResponse` | S→C | 终态帧：`CommandComplete` 含 `query_id`、受影响行数 `rows_affected`、会话事务状态（`Idle`/`InTransaction`/`Failed`）与诊断摘要（耗时、警告、可选 `ExplainAnalyzeReport`）；`ErrorResponse` 含 `error_code`、`ErrorKind`、`sqlstate`、`retryable`、`message`、可选 `txn_id`/`attempt_id`/`table_ids` 与当前事务状态 |
+| `0x0042` / `0x0043` | `CommandComplete` / `ErrorResponse` | S→C | 终态帧：`CommandComplete` 含 `query_id`、受影响行数 `rows_affected`、会话事务状态（`Idle`/`InTransaction`/`Failed`）与诊断摘要（耗时、警告、可选 `ExplainAnalyzeReport`）；`ErrorResponse` 含 `error_code`、`ErrorKind`、`sqlstate`、`retryable`、`message`、可选 `txn_id`/`table_ids` 与当前事务状态 |
 | `0x0050`–`0x0053` | `Cancel` / `CancelAck` / `StopInput` / `Ping`·`Pong` | C↔S | 双向控制帧：`Cancel(target_query_id)` 支持同连接或跨连接取消；`StopInput(reason)` 通知客户端中止流式上传；`Close(0x00FF)` 优雅断连 |
 
 会话状态机与流式上传中断排空规则：
@@ -314,7 +314,7 @@ pub struct SessionState {
 | `ConstraintViolation` | `23505` / `23502` / `23514` | `2001` (`CONSTRAINT_VIOLATION`) | `false` | 主键唯一冲突、NOT NULL、Check 或 `SingleJoin` 多行 |
 | `WriteConflict` | `40001` (`serialization_failure`) | `2002` (`WRITE_CONFLICT`) | `true` | I12 读依赖写冲突或表定义版本冲突，可按新快照重试 |
 | `Fenced` | `40001` / `57P01` | `2003` (`FENCED`) | `true` | 写单元/维护单元租约代际已过时，当前节点已被接管（全仓统一命名 `ErrorKind::Fenced`） |
-| `CommitOutcomeUnknown` | `40000` (`transaction_rollback` 语义未知类) | `2004` (`COMMIT_OUTCOME_UNKNOWN`) | **`false`** | **必填 `DETAIL`: `txn_id=<uuidv7> attempt_id=<uuidv7> tables=<ids>`，严禁伪报回滚** |
+| `CommitOutcomeUnknown` | `40000` (`transaction_rollback` 语义未知类) | `2004` (`COMMIT_OUTCOME_UNKNOWN`) | **`false`** | **必填 `DETAIL`: `txn_id=<uuidv7> tables=<ids>`，严禁伪报回滚** |
 | `QueryExpired` | `40001` / `57014` | `3001` (`QUERY_EXPIRED`) | `true` | 查询超出 Cellar 保留窗口 `T = 1 h`，需以新快照重跑 |
 | `DataFileMissing` | `58P01` (`undefined_file`) | `3002` (`DATA_FILE_MISSING`) | `false` | 已提交引用对象缺失（不变量 I4，绝不返空集） |
 | `DataFileUnreadable` | `58030` (`io_error`) | `3003` (`DATA_FILE_UNREADABLE`) | `false` | 已提交引用对象不可读或 ETag 校验失败 |
@@ -490,9 +490,9 @@ M0.3f 实现[进程日志](workspace.md#46-进程日志)。每行 JSON 或文本
 
 | `event_code` | 日志级别 | 关键结构化字段 | 典型触发与诊断价值 |
 | --- | --- | --- | --- |
-| `HEAD_CAS_CONFLICT` | `INFO` / `WARN` | `table_id`, `head_commit`, `attempt_id`, `conflict_class`, `retry_count` | 观测单表并发写入争抢、失竞四分类与退避频率 |
+| `HEAD_CAS_CONFLICT` | `INFO` / `WARN` | `table_id`, `head_commit`, `cas_nonce`, `conflict_class`, `retry_count` | 观测单表并发写入争抢、失竞四分类与退避频率 |
 | `LEASE_EVENT` | `INFO` / `WARN` | `lease_unit`, `action` (`acquire`/`handoff`/`takeover`/`fenced`), `old_gen`, `new_gen`, `holder` | 追踪写单元租约移交、重启立即接管与旧写者 Fencing |
-| `TXN_OUTCOME_UNKNOWN` | `ERROR` | `txn_id`, `attempt_id`, `table_ids`, `read_back_wait_ms`, `reason` | 标记不确定写或 2PC `intent` 缺失后的后台收敛与告警 |
+| `TXN_OUTCOME_UNKNOWN` | `ERROR` | `txn_id`, `table_ids`, `read_back_wait_ms`, `reason` | 标记不确定写或 2PC `intent` 缺失后的后台收敛与告警 |
 | `READ_DEADLINE_EXCEEDED` | `WARN` | `query_id`, `table_id`, `deadline_kind` (`head_confirm_G`/`retention_T`), `elapsed_ms` | 诊断副本 Head 确认超时 `G = 10 s` 或查询超保留期 `T = 1 h` |
 | `MEMORY_SPILL_TRIGGERED` | `INFO` / `WARN` | `query_id`, `operator`, `reclaim_source`, `spilled_bytes`, `engine_used_ratio` | 归因 85% 溢出水位或单查询预算触发的算子落盘 |
 | `MEMORY_HARD_LIMIT_REJECT` | `WARN` | `query_id`, `requested_bytes`, `engine_used_bytes`, `hard_limit_bytes`, `wait_ms` | 归因 92% 硬限 OOM 拒绝与 `ReservedHeadroom` 保护 |

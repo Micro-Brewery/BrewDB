@@ -220,7 +220,7 @@ Standalone Cellar writes, SQL DML, and structured batch writes share the same gu
    - Cross-table runs `intent` → per-table `Prepare` → `create-if-absent` `decision` (60 s coordinator deadline) → per-table `Resolve` (copying decision into the table log so readers never read `decision`) → delete `intent` then `decision`.
 3. **Acknowledge commit (I2):** Acknowledge SQL `COMMIT` or streaming source positions **only after the covering Head CAS succeeds (or `Commit` decision is confirmed while `intent` exists)**. Background workers seal final batches and stage checkpoint every 8 batches.
 
-Every failed CAS (including `412`) is ambiguous and must resolve from the Head via `attempt_id` + `PreparedAttempt` (`accepted`/`rejected`/`unresolved`), never sending a new attempt before confirmed `rejected`; unknown outcomes converge in the background via a new-generation lease takeover while blocking catalog reads on the writing node for up to `READ_BACK_WAIT = 1 min` (see [ledger-txn.md](../design/ledger-txn.md) Section 4.5).
+Every failed CAS (including `412`) is ambiguous and must resolve from the Head via `cas_nonce` + `PreparedAttempt` (`accepted`/`rejected`/`unresolved`), never sending a new attempt before confirmed `rejected`; unknown outcomes converge in the background via a new-generation lease takeover while blocking catalog reads on the writing node for up to `READ_BACK_WAIT = 1 min` (see [ledger-txn.md](../design/ledger-txn.md) Section 4.5).
 
 ### Session states and transaction completion
 

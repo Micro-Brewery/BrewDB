@@ -65,7 +65,7 @@ impl TableState {
     /// Apply one accepted commit. Replay checks the format's structural
     /// invariants independently of current writer capabilities.
     pub fn apply(&self, commit: &Commit) -> BrewResult<Self> {
-        if commit.table_id != self.metadata.table_id() || commit.attempt_id.is_nil() {
+        if commit.table_id != self.metadata.table_id() || commit.txn_id.is_nil() {
             return Err(BrewError::invalid_input("invalid commit identity"));
         }
         if self.commit.next_checked() != Some(commit.number) {
@@ -225,7 +225,7 @@ fn validate_successor(old: &TableMetadata, new: &TableMetadata) -> BrewResult<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brew_common::AttemptId;
+    use crate::TxnId;
     use std::num::NonZeroU64;
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
         let mut change = Commit {
             table_id: metadata.table_id(),
             number: CommitNumber::MAX,
-            attempt_id: AttemptId::new_v7(),
+            txn_id: TxnId::new_v7(),
             seq_high_water: SequenceNumber::ZERO,
             actions: vec![Action::SetMetadata(metadata)],
         };

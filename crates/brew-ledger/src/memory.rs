@@ -1,10 +1,10 @@
 use crate::metrics::{ActiveView, LedgerMetrics, Operation};
 use crate::{
     Decision, Key, Ledger, LedgerFuture, LedgerRead, LedgerTransaction, Record, Revision,
-    ScanOptions, ScanResult, WriteOp,
+    ScanOptions, ScanResult, TxnId, WriteOp,
 };
 use brew_common::metrics::MetricsRegistry;
-use brew_common::{AttemptId, BrewError, BrewResult};
+use brew_common::{BrewError, BrewResult};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU64,
@@ -48,7 +48,7 @@ impl MemoryLedger {
 
 #[derive(Default)]
 struct State {
-    attempts: HashMap<AttemptId, (Intent, Decision)>,
+    decisions: HashMap<TxnId, (Intent, Decision)>,
     current: Snapshot,
     active: BTreeMap<Option<Revision>, usize>,
     // A missing key can be created and deleted while a transaction is open.
@@ -98,13 +98,13 @@ impl State {
 
     fn publish(
         &mut self,
-        attempt: AttemptId,
+        txn_id: TxnId,
         at: Option<Revision>,
         intent: Intent,
     ) -> BrewResult<(Decision, bool)> {
-        if let Some((original, decision)) = self.attempts.get(&attempt) {
+        if let Some((original, decision)) = self.decisions.get(&txn_id) {
             if original != &intent {
-                return Err(BrewError::invalid_input("attempt intent mismatch"));
+                return Err(BrewError::invalid_input("transaction intent mismatch"));
             }
             return Ok((*decision, true));
         }
@@ -132,7 +132,7 @@ impl State {
                 }
             }
         }
-        self.attempts.insert(attempt, (intent, outcome));
+        self.decisions.insert(txn_id, (intent, outcome));
         Ok((outcome, false))
     }
 }
@@ -254,7 +254,7 @@ impl Drop for Registration {
 struct Transaction {
     registration: Registration,
     view: Snapshot,
-    attempt: AttemptId,
+    txn_id: TxnId,
     reads: Mutex<Reads>,
     ops: BTreeMap<Key, WriteOp>,
     failed: bool,
@@ -354,7 +354,7 @@ impl LedgerTransaction for Transaction {
                     drop(self.view);
                     let mut state = self.registration.ledger.lock()?;
                     state.publish(
-                        self.attempt,
+                        self.txn_id,
                         self.registration.at,
                         Intent {
                             reads,
@@ -414,10 +414,10 @@ impl Ledger for MemoryLedger {
             }) as Box<dyn LedgerRead>)
         }))
     }
-    fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
+    fn begin(&self, txn_id: TxnId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
         Box::pin(self.metrics.observe(Operation::Begin, async move {
-            if attempt.is_nil() {
-                return Err(BrewError::invalid_input("nil attempt"));
+            if txn_id.is_nil() {
+                return Err(BrewError::invalid_input("nil transaction ID"));
             }
             let mut state = self.lock()?;
             let view = state.current.clone();
@@ -432,16 +432,16 @@ impl Ledger for MemoryLedger {
                     at: view.at,
                 },
                 view,
-                attempt,
+                txn_id,
                 reads: Mutex::default(),
                 ops: BTreeMap::new(),
                 failed: false,
             }) as Box<dyn LedgerTransaction>)
         }))
     }
-    fn decision(&self, id: AttemptId) -> LedgerFuture<'_, Option<Decision>> {
+    fn decision(&self, id: TxnId) -> LedgerFuture<'_, Option<Decision>> {
         Box::pin(self.metrics.observe(Operation::Decision, async move {
-            Ok(self.lock()?.attempts.get(&id).map(|(_, d)| *d))
+            Ok(self.lock()?.decisions.get(&id).map(|(_, d)| *d))
         }))
     }
 }
@@ -466,7 +466,7 @@ mod tests {
             namespace: Namespace::System,
             key: vec![1],
         };
-        let begin = |n| ready(db.begin(AttemptId::from_u128(n)));
+        let begin = |n| ready(db.begin(TxnId::from_u128(n)));
         let index = || Arc::as_ptr(&db.lock().unwrap().current.records);
         let initial = index();
         let mut put = begin(1);

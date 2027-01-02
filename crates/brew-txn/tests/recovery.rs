@@ -1,7 +1,7 @@
 //! A test-only adapter loses replies on the boundary between Ledger and the session.
 #![cfg(unix)]
 
-use brew_common::{AttemptId, BrewError, DatabaseId, ErrorKind, TxnId};
+use brew_common::{BrewError, DatabaseId, ErrorKind};
 use brew_filesystem::LocalFileSystem;
 use brew_ledger::{
     Decision as LedgerDecision, Key, Ledger, LedgerRead, LedgerTransaction, Namespace, WriteOp,
@@ -9,7 +9,7 @@ use brew_ledger::{
 use brew_ledger_slate::SlateLedger;
 use brew_txn::{
     Access, Decision, SessionState, Transaction, TransactionContext, TransactionManager, TxnFuture,
-    TxnState,
+    TxnId, TxnState,
 };
 use std::{
     env, fs,
@@ -38,21 +38,24 @@ impl TransactionManager for Manager {
         DatabaseId::from_u128(1)
     }
 
-    fn begin(&self, _txn: TxnId, attempt: AttemptId) -> TxnFuture<'_, Box<dyn Transaction>> {
+    fn begin(&self, txn: TxnId) -> TxnFuture<'_, Box<dyn Transaction>> {
         Box::pin(async move {
             Ok(Box::new(Writer {
-                inner: self.db.begin(attempt).await?,
+                inner: self
+                    .db
+                    .begin(brew_ledger::TxnId::from_u128(txn.as_u128()))
+                    .await?,
                 paused: self.paused.clone(),
                 send: true,
             }) as Box<dyn Transaction>)
         })
     }
 
-    fn resolve(&self, attempt: AttemptId) -> TxnFuture<'_, Option<Decision>> {
+    fn resolve(&self, txn: TxnId) -> TxnFuture<'_, Option<Decision>> {
         Box::pin(async move {
             Ok(self
                 .db
-                .decision(attempt)
+                .decision(brew_ledger::TxnId::from_u128(txn.as_u128()))
                 .await?
                 .map(|decision| match decision {
                     LedgerDecision::Committed(_) => Decision::Committed,
@@ -93,10 +96,10 @@ fn key() -> Key {
     }
 }
 
-async fn lose_reply(manager: &Manager, value: u8, send: bool) -> AttemptId {
+async fn lose_reply(manager: &Manager, value: u8, send: bool) -> TxnId {
     let mut ctx = TransactionContext::new();
     ctx.begin().unwrap();
-    let attempt = ctx.attempt_id().unwrap();
+    let txn = ctx.txn_id().unwrap();
     let writer = ctx
         .transaction(manager, Access::PersistentWrite)
         .await
@@ -130,14 +133,14 @@ async fn lose_reply(manager: &Manager, value: u8, send: bool) -> AttemptId {
     assert_eq!(ctx.txn_state(), Some(TxnState::Committing));
     let err = ctx.commit().await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::CommitOutcomeUnknown);
-    assert_eq!(err.metadata().attempt_id, Some(attempt));
+    assert_eq!(err.metadata().txn_id, Some(txn.as_u128()));
     assert_eq!(ctx.txn_state(), Some(TxnState::OutcomeUnknown));
     assert_eq!(ctx.state(), SessionState::Idle);
     assert_eq!(ctx.writer_id(), Some(manager.database_id()));
-    assert_eq!(ctx.attempt_id(), Some(attempt));
+    assert_eq!(ctx.txn_id(), Some(txn));
     assert!(ctx.rollback().await.is_err());
     assert_eq!(ctx.txn_state(), Some(TxnState::OutcomeUnknown));
-    attempt
+    txn
 }
 
 #[test]
@@ -161,13 +164,13 @@ fn resolve_lost_replies_after_process_restart() {
             let conflict = lose_reply(&manager, 2, true).await;
             // Lose the request before it reaches Ledger. No decision exists.
             let missing = lose_reply(&manager, 3, false).await;
-            fs::write("attempts", format!("{committed}\n{conflict}\n{missing}")).unwrap();
-            fs::rename("attempts", "ready").unwrap();
+            fs::write("txns", format!("{committed}\n{conflict}\n{missing}")).unwrap();
+            fs::rename("txns", "ready").unwrap();
             std::io::stdin().read_exact(&mut [0]).unwrap();
             panic!("unexpected resume");
         });
     }
-    let dir = env::temp_dir().join(format!("brew-txn-{}", AttemptId::new_v7()));
+    let dir = env::temp_dir().join(format!("brew-txn-{}", TxnId::new_v7()));
     fs::create_dir(&dir).unwrap();
     let mut child = Command::new(env::current_exe().unwrap())
         .args([
@@ -190,14 +193,14 @@ fn resolve_lost_replies_after_process_restart() {
     }
     child.kill().unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(9));
-    let attempts = fs::read_to_string(ready).unwrap();
+    let txns = fs::read_to_string(ready).unwrap();
     let recover = async {
         let mount = LocalFileSystem::at(&dir).await.unwrap();
         let manager = Manager {
             db: SlateLedger::open(Arc::new(mount), "ledger").await.unwrap(),
             paused: Arc::default(),
         };
-        let mut ids = attempts.lines().map(|id| id.parse::<AttemptId>().unwrap());
+        let mut ids = txns.lines().map(|id| id.parse::<TxnId>().unwrap());
         for expected in [Some(Decision::Committed), Some(Decision::Aborted), None] {
             let id = ids.next().unwrap();
             assert_eq!(manager.resolve(id).await.unwrap(), expected);

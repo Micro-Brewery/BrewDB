@@ -2,8 +2,9 @@
 use brew_cellar::{
     Action, Column, ColumnId, Commit, CommitNumber, DataFile, FileSeq, GenerationId, PartitionSpec,
     SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts, TableSchema, TableState,
+    TxnId,
 };
-use brew_common::{AttemptId, Field, LogicalType};
+use brew_common::{Field, LogicalType};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -69,7 +70,7 @@ fn commit(table: &TableState, number: u64, seq: i64, actions: Vec<Action>) -> Co
     Commit {
         table_id: table.metadata().table_id(),
         number: CommitNumber::new(number),
-        attempt_id: AttemptId::new_v7(),
+        txn_id: TxnId::new_v7(),
         seq_high_water: SequenceNumber::new(seq),
         actions,
     }
@@ -102,7 +103,7 @@ fn invalid_commits_leave_the_prefix_unchanged() {
     for bad in [
         wrong_table,
         Commit {
-            attempt_id: AttemptId::nil(),
+            txn_id: TxnId::nil(),
             ..commit(&state, 2, 9, vec![append()])
         },
         commit(&state, 3, 9, vec![append()]),

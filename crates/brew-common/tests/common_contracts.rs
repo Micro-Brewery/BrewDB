@@ -9,9 +9,9 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{
-    AttemptId, BrewError, ByteSize, ConfigEntry, ConfigMutability, ConfigOptions, ConfigSource,
-    ConfigStore, DatabaseId, ErrorKind, ErrorStage, Field, LogicalType, QueryId, Ratio, Schema,
-    SessionConfigOverrides, StorageLocation, StructField, TableConfigOverrides, TimeUnit, TxnId,
+    BrewError, ByteSize, ConfigEntry, ConfigMutability, ConfigOptions, ConfigSource, ConfigStore,
+    DatabaseId, ErrorKind, ErrorStage, Field, LogicalType, QueryId, Ratio, Schema,
+    SessionConfigOverrides, StorageLocation, StructField, TableConfigOverrides, TimeUnit,
     config_namespace, dotted_key_to_env_var, env_var_to_dotted_key, is_valid_sqlstate,
 };
 
@@ -74,8 +74,6 @@ fn shared_uuid_v7_ids_layout_roundtrip_and_rfc_fields() {
 
     check_uuid_id!(DatabaseId);
     check_uuid_id!(QueryId);
-    check_uuid_id!(TxnId);
-    check_uuid_id!(AttemptId);
 }
 
 #[test]
@@ -148,11 +146,10 @@ fn error_kind_unified_fenced_source_chain_display_and_sqlstate_validation() {
     assert_eq!(ErrorKind::Binding.sqlstate(), "42P01");
     assert_eq!(ErrorKind::NotFound.sqlstate(), "42704");
 
-    // Display includes query_id, txn_id, attempt_id, object_key, and context
+    // Display includes query_id, txn_id, object_key, and context
     let qid = QueryId::new_v7();
-    let txn_id = TxnId::new_v7();
-    let attempt_id = AttemptId::new_v7();
-    let unknown = BrewError::commit_outcome_unknown(txn_id, Some(attempt_id), "head CAS timed out")
+    let txn_id = 0x0123_4567_89ab_7def_8123_4567_89ab_cdef;
+    let unknown = BrewError::commit_outcome_unknown(txn_id, "head CAS timed out")
         .with_query_id(qid)
         .with_context("object=orders")
         .with_context("object=items")
@@ -161,8 +158,8 @@ fn error_kind_unified_fenced_source_chain_display_and_sqlstate_validation() {
     assert!(!unknown.is_retryable());
     let rendered = unknown.to_string();
     assert!(rendered.contains(&format!("query_id={qid}")));
-    assert!(rendered.contains(&format!("txn_id={txn_id}")));
-    assert!(rendered.contains(&format!("attempt_id={attempt_id}")));
+    assert_eq!(unknown.metadata().txn_id, Some(txn_id));
+    assert!(rendered.contains("txn_id=01234567-89ab-7def-8123-456789abcdef"));
     assert!(rendered.contains("object=orders"));
     assert!(rendered.contains("object=items"));
     assert!(rendered.contains("object=tables/orders/head"));
