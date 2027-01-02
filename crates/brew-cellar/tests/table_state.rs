@@ -1,10 +1,10 @@
 //! Logical state transitions are independent of the Catalog and physical leaf layout.
 use brew_cellar::{
-    Action, Checkpoint, Column, ColumnId, Commit, CommitNumber, DataFile, FileSeq, GenerationId,
-    LeafId, PartitionSpec, SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts,
+    Action, Checkpoint, Commit, CommitNumber, DataFile, FileSeq, GenerationId, LeafId,
+    PartitionSpec, SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts,
     TableSchema, TableState, TxnId,
 };
-use brew_common::{Field, LogicalType};
+use brew_common::{Column, ColumnId, Field, LogicalType};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 

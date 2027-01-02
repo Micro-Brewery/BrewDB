@@ -55,7 +55,7 @@ The workspace has 21 libraries and two binaries, 23 business members plus the se
 | # | Crate | Kind | Core responsibilities | Direct internal dependencies |
 | --- | --- | --- | --- | --- |
 | 8 | `brew-cellar` | `lib` | Object-native table storage and catalog (aligned with Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`): builds `catalog/` Name Registry Head Log, per-table Head Logs, and `transactions/<id>/{intent,decision}` cross-table 2PC in standalone mode; defines `WriteId`/`FileSeq`, `Snapshot`/`GenerationId`/`Visibility`/`DeleteKind`, DV-aware `exact` table file stats, typed binary actions (table-level `SetConfig` reuses `brew-common::config`) and deterministic `state.apply(&commit)`, manifest checkpoints, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint coordination, Invariant I16) and inline small writes, key/position Deletion Vectors (merged `delete_sequence` files and `<= 4 KiB` inline `AddInlineDeleteFiles`), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`, `batch_lookup`/`batch_fetch`, L0/L1+ & independent Index Compaction), table/file statistics and NDV HLL sketches, explicit time-column TTL (`TtlSpec`), in-place `ReplaceFiles` and horizontal/vertical Data Compaction (reused by manual `REWRITE`), bridging `CachedBlockPin` into `Buffer::Pinned`, maintenance beside the writer and concurrent writers, and 3-part reader-write-nothing GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-vortex` |
-| 9 | `brew-catalog` | `lib` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. Retains `CatalogSet`, versioned `TableDefinition` / `TableSchema`, stable UUIDv7, search paths and function signatures. | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
+| 9 | `brew-catalog` | `lib` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. Retains `CatalogNamespace`, versioned `TableEntry`, stable UUIDv7, search paths and function signatures. | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · Expressions, functions, parsing, planning, execution, and file format interop
 
@@ -140,8 +140,8 @@ Layer 0
 
 Except for diagnostic metadata, all identifiers passed across modules, snapshots, or persistence boundaries must be strongly typed wrappers (zero-cost `#[repr(transparent)]` newtypes for single-field IDs, dedicated structs for composite IDs); passing raw `u32`/`u64`/`i64`/`u128` integers across interfaces is prohibited. Stable IDs never embed in-process memory addresses and require no central auto-increment sequence service. `brew-common::id` generates RFC 9562 `UUIDv7` via lock-free atomic state + `thread_local!` entropy (and exposes a lightweight generator helper for upper-layer UUIDv7 IDs).
 
-- Check identity semantics and lifetime before selecting the owner in the dependency graph. Only `DatabaseId` and `QueryId` live in `brew-common`. Ledger database scope and transaction participants share one database identity.
-- Domains reuse `define_uuid_v7_id!`. The future SQL catalog owns its table and column identities. `BrewCatalog` maps them to Cellar. SQL `SchemaId` and account `UserId` are deferred until their owners are implemented.
+- Shared database and query identities live in `brew-common::id`. The table-local column identity lives in `brew-common::schema`. Ledger scopes and transaction participants share a `DatabaseId`.
+- Domains reuse `define_uuid_v7_id!`. A native managed table has distinct SQL `ObjectId` and Cellar `TableId` types with identical UUID bytes. Account `UserId` belongs to a later slice.
 
 | ID type | Owner crate | Underlying representation | Scope and invariants |
 | --- | --- | --- | --- |
@@ -152,7 +152,8 @@ Except for diagnostic metadata, all identifiers passed across modules, snapshots
 | `TxnId` | `brew-txn` | `u128` (UUIDv7) | Engine transaction across enlisted databases |
 | `TxnId` | `brew-ledger` | `u128` (UUIDv7) | KV transaction bound to one intent and decision |
 | `TxnId` | `brew-cellar` | `u128` (UUIDv7) | Single or multi-table transaction resolved by the catalog |
-| `ColumnId` | `brew-cellar` | `u32` | Stable intra-table column ID (aligned with Iceberg Field IDs), monotonically allocated via `next_column_id` on schema evolution; rename/reorder preserves ID, drop-and-recreate allocates a fresh ID |
+| `ObjectId` | `brew-catalog` | UUIDv7 | Stable identity of a SQL schema, table or view |
+| `ColumnId` | `brew-common::schema` | `u32` | Stable within a table. Cellar tracks the allocation bound in `last_column_id`. Rename and reorder retain IDs. Recreation gets a fresh ID |
 | `CommitNumber` | `brew-cellar` | `u64` | Dense monotonic commit number (`commit`) within a single Head Log; names log states, batches, checkpoints, floor, uncertain-write resolution, and cache-release pins (20-digit object-key formatter extension lives in `brew-cellar`) |
 | `SequenceNumber` | `brew-cellar` | `i64` | Sparse monotonic sequence number (`seq`) allocated per table; valid data rows strictly require `seq > 0` (`is_valid_row_seq()`), empty-table high water is `0`; used for visibility, deletion vectors, and maintenance cutoffs; maintenance draws no `seq` |
 | `FileId` | `brew-filesystem` | `u128` (UUIDv7) | Immutable physical file/object identity used by `BufferManager` cache keys and `FileHandle` identity |
@@ -185,7 +186,7 @@ Except for diagnostic metadata, all identifiers passed across modules, snapshots
 ### 4.4 `LogicalType`, pure logical `Schema`, and relocated contracts ownership table
 
 - **`LogicalType` and semantic rules (retained in `brew-common::types`):** Single authoritative logical type system with recursive validation, true type-aware `is_orderable()` / `is_hashable()`, lossless implicit casts (rejecting lossy `Int64`/`Int128`/`UInt64`/`Decimal128 -> Float64`, fixing the 39-digit `Int128 -> Decimal128` boundary, tightening `Date32 -> TIMESTAMPTZ`, checking `Struct` `nullable`), and `common_supertype` including `Struct`.
-- **Pure logical `Schema` decoupled from execution batches (Route B, owned by `brew-common::schema`):** Keeps only lightweight `Field { name, logical_type, nullable }` and `Schema { fields }`, **strictly omitting mandatory `ColumnId` and global column-name uniqueness** (supporting `SELECT e.id, m.id` self-joins, `SELECT a, a` duplicate projections, and expression-derived columns without `ColumnId`); hot-path `brew-vector::Chunk` carries only `columns`/`row_count`/`selection` without `Schema` (validating on demand via `validate_against(&brew_common::Schema)`); table-unique `ColumnId`, table-unique column names, defaults, primary keys, and constraints live in `brew-catalog` / `brew-cellar`'s `TableDefinition` / `TableSchema`.
+- **Logical schemas and table columns.** In `brew-common::schema`, a `Schema` holds only `Field` values. Projections may repeat names or introduce derived fields without IDs. A `Column { id: ColumnId, field: Field }` adds stable table identity. `TableEntry` and Cellar metadata enforce their own uniqueness rules and constraints. A `brew-vector::Chunk` carries only columns, row count and selection, with optional boundary validation via `validate_against`.
 - **Relocated contracts LCA ownership table** (eliminating scope creep and reverse naming in `brew-common`):
 
 | Relocated type / capability | Target owner crate | Ownership rationale & bridging |

@@ -9,10 +9,10 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{
-    BrewError, ByteSize, ConfigEntry, ConfigMutability, ConfigOptions, ConfigSource, ConfigStore,
-    DatabaseId, ErrorKind, ErrorStage, Field, LogicalType, QueryId, Ratio, Schema,
-    SessionConfigOverrides, StorageLocation, StructField, TableConfigOverrides, TimeUnit,
-    config_namespace, dotted_key_to_env_var, env_var_to_dotted_key, is_valid_sqlstate,
+    BrewError, ByteSize, Column, ColumnId, ConfigEntry, ConfigMutability, ConfigOptions,
+    ConfigSource, ConfigStore, DatabaseId, ErrorKind, ErrorStage, Field, LogicalType, QueryId,
+    Ratio, Schema, SessionConfigOverrides, StorageLocation, StructField, TableConfigOverrides,
+    TimeUnit, config_namespace, dotted_key_to_env_var, env_var_to_dotted_key, is_valid_sqlstate,
 };
 
 fn hash_of<T: Hash>(value: &T) -> u64 {
@@ -1067,6 +1067,29 @@ fn restore_table_overrides_validates_the_complete_map() {
             .vortex_part_rows,
         8192
     );
+}
+
+#[test]
+fn table_columns_preserve_identity_independently_of_field_names() {
+    assert_eq!(size_of::<ColumnId>(), size_of::<u32>());
+    assert_eq!(ColumnId::ZERO.get(), 0);
+    assert_eq!(ColumnId::MAX.next_checked(), None);
+    assert_eq!(ColumnId::ZERO.checked_sub(1), None);
+    assert!("4294967296".parse::<ColumnId>().is_err());
+
+    let id = ColumnId::new(42);
+    assert_eq!(id.to_string().parse::<ColumnId>().unwrap(), id);
+    let mut column = Column {
+        id,
+        field: Field::non_null("a", LogicalType::Int64),
+    };
+    column.field.name = "renamed".into();
+    assert_eq!(column.id, id);
+    let replacement = Column {
+        id: id.next_checked().unwrap(),
+        field: column.field.clone(),
+    };
+    assert_ne!(column, replacement);
 }
 
 #[test]

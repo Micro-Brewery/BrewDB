@@ -78,14 +78,14 @@ Binder 在当前事务已固定的读视图内消费 AST，一次性完成全部
 1. **三级名称解析与搜索路径**：严格调用 `brew-catalog` 的 `NameResolver`，遵循 [ledger-txn.md](ledger-txn.md) 第 9 节与 L1 规则——一段名按 `temp` → `search_path` → 当前库默认 Schema → `system` 视图查找；二段名 `x.t` 若 `x` 同时匹配库名与 Schema 名则立即报 `ErrorKind::Binding` 歧义错误要求三段名；记录 `ResolutionFingerprint` 供预备语句校验路径遮蔽与临时表变化。
 2. **基于 `RelationId` 与 `ColumnId` 的强绑定**：
    - 表扫描、派生表、CTE 与子查询的每一次出现均分配语句内唯一的 `RelationId(u32)`；
-   - 物理表列直接绑定至 Cellar 不可变带版本 `TableDefinition` 中的稳定 **`ColumnId(u32)`**（`brew-expr::ColumnRef::Bound { relation, column }`），改名与调序不改变列身份，自连接两侧（如 `employees e JOIN employees m`）因 `RelationId` 不同而天然无歧义；
+   - 物理表列直接绑定至 SQL 目录不可变带版本 `TableEntry` 中的稳定 **`ColumnId(u32)`**（`brew-expr::ColumnRef::Bound { relation, column }`），改名与调序不改变列身份，自连接两侧（如 `employees e JOIN employees m`）因 `RelationId` 不同而天然无歧义；
    - 逻辑阶段全程禁用物理下标 `ColumnRef::Input(usize)`，绑定结束强制调用 `ExprArena::validate_logical()`。
 3. **统一 `system` Catalog 函数解析与确定性重载**：
-   - Binder 从 `system` Catalog 的函数 `CatalogSet`（标量/聚合/专用窗口共享一组，表函数独立一组）按名与上下文检索候选 `FunctionDescriptor`；
+   - Binder 从 `system` Catalog 的函数 `CatalogNamespace`（标量/聚合/专用窗口共享一组，表函数独立一组）按名与上下文检索候选 `FunctionDescriptor`；
    - 严格依据 `brew-common` 统一类型提升代价（精确匹配 < 无损宽化 < 受控隐式转换）选出全局唯一最优重载并显式插入 `ExprNode::Cast`，注册顺序不影响结果；无匹配或等价平局确定性报 `ErrorKind::Binding` / `ErrorKind::Type`；
    - 聚合函数调用在 `OVER (...)` 上下文中自动复用同一 `AggregateFunction` 定义；专用窗口函数（`rank`、`dense_rank`、`row_number`、`lag`、`lead` 等）在非 `OVER` 上下文中立即拒绝；表函数调用 `bind()` 在绑定期确定精确输出 `Schema` 与不可变 `BoundTableFunction`。
 4. **预备语句三层失效校验**：
-   - 执行前核对已绑定对象的 `(TableId, schema_version)` 与 `ResolutionFingerprint`；
+   - 执行前核对已绑定对象的 `(ObjectId, entry_version)` 与 `ResolutionFingerprint`；
    - 任何依赖失效触发重绑定：参数与输出契约不变时透明继续，契约变化则报错要求客户端重新 `Prepare`；
    - 绑定有效但统计或绑定参数选择率发生显著偏移时，允许从已绑定逻辑计划直接触发参数敏感重优化，无需重解析。
 
@@ -96,7 +96,7 @@ Binder 在当前事务已固定的读视图内消费 AST，一次性完成全部
 ```rust
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
-    TableScan(LogicalTableScan),       // 携带 TableId, schema_version, projected ColumnIds, pushed_filters
+    TableScan(LogicalTableScan),       // 携带 ObjectId, entry_version, projected ColumnIds, pushed_filters
     TableFuncScan(LogicalTableFunc),   // 内置生成表函数 / system 虚拟表 / brew-formats 外部文件源
     Values(LogicalValues),
     Filter { input: Box<LogicalPlan>, predicate: ExprId },
@@ -396,7 +396,7 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 
 ### 6.1 统一写算子流水线（SQL DML、结构化批量流与 `REWRITE`）
 
-所有数据变更统一经由 `brew-exec` 写算子与 `brew-pipeline` 执行，共享同一套目标表绑定、类型转换、非空/Check/主键唯一性约束检查、默认列填充（使用 `TableDefinition` 的 `write_default`，严禁混用 `initial_default`）与冲突处理逻辑：
+所有数据变更统一经由 `brew-exec` 写算子与 `brew-pipeline` 执行，共享同一套目标表绑定、类型转换、非空/Check/主键唯一性约束检查、默认列填充（使用 `TableEntry` 的 `write_default`，严禁混用 `initial_default`）与冲突处理逻辑：
 
 | 写语句 / 入口 | 执行拓扑与关键语义 |
 | --- | --- |

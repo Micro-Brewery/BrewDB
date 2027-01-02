@@ -8,8 +8,8 @@
 //!
 //! - [`id`]: Shared database and query IDs and UUIDv7 primitives.
 //! - [`types`]: Canonical [`LogicalType`] definitions and lossless implicit coercion rules.
-//! - [`schema`]: Pure logical [`Field`] and [`Schema`] metadata (no mandatory `ColumnId`,
-//!   permits duplicate/derived column names; separated from hot-path `brew-vector::Chunk`).
+//! - [`schema`]: Logical [`Field`] and [`Schema`] metadata for query results, plus
+//!   [`Column`] and [`ColumnId`] for stable table columns.
 //! - [`error`](mod@error): Unified [`BrewError`] / [`ErrorKind`] (unified `Fenced`) with deterministic
 //!   PostgreSQL `SQLSTATE` / BrewTap V1 error-code mappings and preserved `source()` chains.
 //! - [`logging`]: Shared logging interface, typed records and macros.
@@ -39,5 +39,5 @@ pub use metrics::{
     Counter, Gauge, Histogram, HistogramSnapshot, MetricDescriptor, MetricKind, MetricSample,
     MetricUnit, MetricValue, MetricsRegistry, MetricsSnapshot,
 };
-pub use schema::{Field, Schema};
+pub use schema::{Column, ColumnId, Field, Schema};
 pub use types::{LogicalType, MAX_DECIMAL128_PRECISION, StructField, TimeUnit};

@@ -594,7 +594,7 @@ pub fn record(kernel: KernelKind, left: FormTag, right: FormTag) {
 
 严格遵循 [architecture.md](../arch/architecture.md) 第 2 节与 [workspace.md](workspace.md) 约束：
 
-- **单一权威索引**：Engine 启动初始化时调用 `brew_functions::register_builtins(system_catalog)`，一次性将全部内置标量、聚合、专用窗口与表函数写入保留库 `system` 的 Catalog（标量、聚合与专用窗口函数共享一个 `CatalogSet` 命名空间，表函数独占另一个 `CatalogSet` 命名空间），**全系统不另设独立的 `FunctionRegistry`**。
+- **单一权威索引**：Engine 启动初始化时调用 `brew_functions::register_builtins(system_catalog)`，一次性将全部内置标量、聚合、专用窗口与表函数写入保留库 `system` 的 Catalog（标量、聚合与专用窗口函数共享一个 `CatalogNamespace` 命名空间，表函数独占另一个 `CatalogNamespace` 命名空间），**全系统不另设独立的 `FunctionRegistry`**。
 - **运行期不可变与零复制共享**：所有内置函数条目在 Engine 整个生命周期内只读不可变，不依赖 Ledger 持久化；所有会话与挂载库（`AttachedDatabase`）通过 `system` Catalog 共享同一组只读签名与内核引用，挂载新库时不复制。
 - **预备语句免检优化**：由于内置函数定义在运行期永不变更，预备语句执行前可省去对内置函数定义版本的校验（仍照常校验搜索路径与对象遮蔽条件）。
 

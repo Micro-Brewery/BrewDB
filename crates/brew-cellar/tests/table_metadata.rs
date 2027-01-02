@@ -1,9 +1,9 @@
 //! Versioned table definitions independent of SQL catalogs and storage backends.
 use brew_cellar::{
-    Column, ColumnId, PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder,
-    TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
+    PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder, TableId,
+    TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
 };
-use brew_common::{ErrorKind, Field, LogicalType, TimeUnit};
+use brew_common::{Column, ColumnId, ErrorKind, Field, LogicalType, TimeUnit};
 
 const KEY: ColumnId = ColumnId::new(1);
 const CLOCK: ColumnId = ColumnId::new(2);

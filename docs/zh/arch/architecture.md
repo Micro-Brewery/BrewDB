@@ -61,7 +61,7 @@ DatabaseManager 从 BrewDB Ledger 恢复数据库注册信息，按需打开数�
 
 ### Catalog 与名称解析
 
-**对象与命名空间。** 库内 Catalog 按 Schema 组织具有独立身份和生命周期的 `CatalogEntry`。同一 Schema 内按 DuckDB 的 `CatalogSet` 方式划分名称。表和视图共享命名空间，标量函数、聚合函数和专用窗口函数共享另一组，表函数单独成组。索引、序列、类型各自独立。列和约束随表定义管理，列保留稳定标识。分组只约定名称冲突规则，首版支持的对象种类另行界定。
+**对象与命名空间。** 库内 Catalog 按 Schema 组织具有独立身份和生命周期的 `CatalogEntry`。同一 Schema 内按 `CatalogNamespace`划分名称。表和视图共享命名空间，标量函数、聚合函数和专用窗口函数共享另一组，表函数单独成组。索引、序列、类型各自独立。列和约束随表定义管理，列保留稳定标识。分组只约定名称冲突规则，首版支持的对象种类另行界定。
 
 **会话搜索路径。** Session 维护有序的 `database.schema` 列表，初始仅包含当前库的默认 Schema。用户可显式加入其他挂载库的 Schema。`USE` 将列表重置为指定的库和 Schema，省略 Schema 时使用该库默认值。`ATTACH` 不改变列表。首项决定当前库、当前 Schema 和未限定的普通 `CREATE TABLE` 的目标。`CREATE TEMP TABLE` 在会话私有的临时 Catalog 中建表，临时对象随会话结束释放，重启后不恢复。
 
@@ -197,7 +197,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
 每张表在 Head Log 上维护两个严格解耦的编号：**`commit`（Head 级稠密单调）** 唯一命名日志状态、批对象、Checkpoint、`floor`、不确定写裁决与缓存释放 pin；**`seq`（表级稀疏 `i64`）** 负责行可见性、Deletion Vector 与维护 Cutoff（表内新记录 `seq` 严格高于历史已提交 `seq`，维护任务绝不抽取新 `seq`）。
 
 - **表级读视图**：访问某张表时，写节点默认服务本地最新状态（可按提交发布以屏蔽未提交缓冲），副本通过条件 GET（`If-None-Match`）确认该表 Head（未变 304 零 body），保证看到查询开始前至少 `S`（默认 `1 s`，`S = 0` 为严格线性读）已确认的所有提交，且受 Head 确认超时 `G = 10 s` 与保留窗口 `T = 1 h`（扣除 `max(S, G)`）约束（全部从发出 GET 时刻起算）。跨多表读取时，各表独立固定自身已确认的 `(table, commit)` 快照，**不保证跨表全局同一原子快照**。
-- **表定义、状态与物理布局独立演进**：SQL Catalog 管理不可变带版本 `TableDefinition` 与稳定 `UUIDv7` 标识，依赖随 `catalog/` Name Registry Head Log 持久化，通过库内事务协同 DDL；删除后同名重建分配全新 `UUIDv7` 与新表目录，旧依赖绝不凭名转移。
+- **表定义、状态与物理布局独立演进**。托管模式下，SQL Catalog 在库内事务中通过 Ledger 协调 DDL，按版本构建不可变 `TableEntry`。普通数据写入不改变目录版本。删除后同名重建分配新 UUIDv7，旧依赖不会按名称转移。
 - **点查与扫描一致**：同一 `(table, commit)` 读视图下，主键 LSM-SST `batch_lookup`/`batch_fetch` 与批量扫描必须返回完全一致的可见版本，不受后台 Compaction 干扰。
 
 ### 并发写入与冲突处理

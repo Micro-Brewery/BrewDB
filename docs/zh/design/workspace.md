@@ -55,7 +55,7 @@
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
 | 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：独立模式构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`Snapshot`/`GenerationId`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、二进制 Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `state.apply(&commit)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-vortex` |
-| 9 | `brew-catalog` | `lib` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 保留 `CatalogSet`、版本化 `TableDefinition` / `TableSchema`、稳定 UUIDv7、搜索路径与函数签名。 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
+| 9 | `brew-catalog` | `lib` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 保留 `CatalogNamespace`、版本化 `TableEntry`、稳定 UUIDv7、搜索路径与函数签名。 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · 表达式、函数、解析、优化、执行与文件格式互操作
 
@@ -140,8 +140,8 @@ Layer 0
 
 除只用于展示的错误诊断字段外，所有跨模块、跨快照或持久化传递的标识必须定义为强类型封装（单字段 ID 为零开销 `#[repr(transparent)]` Newtype，复合 ID 为专用结构体），严禁跨接口传递裸整数（`u32`/`u64`/`i64`/`u128`）混用。稳定标识不携带进程内内存地址，不依赖中心自增发号器。`brew-common::id` 采用无锁原子状态 + `thread_local!` 熵源生成 RFC 9562 `UUIDv7`（并对外公开轻量生成原语供上层局部 UUIDv7 ID 复用）。
 
-- 先核对身份的生命周期和含义，再按依赖关系决定归属。`brew-common` 仅保留 `DatabaseId` 和 `QueryId`。Ledger 的库作用域和事务参与者共享同一个数据库身份。
-- 各领域复用 `define_uuid_v7_id!`。SQL 表、列身份由 Catalog 实施时独立定义，`BrewCatalog` 负责映射到 Cellar。SQL 的 `SchemaId` 和账号的 `UserId` 留待相应模块实施。
+- 共享的数据库和查询身份在 `brew-common::id`，表内列身份在 `brew-common::schema`。Ledger 库作用域和事务参与者共享同一 `DatabaseId`。
+- 各领域复用 `define_uuid_v7_id!`。原生托管表的 SQL `ObjectId` 与 Cellar `TableId` 共享 UUID 字节，类型各自独立。账号 `UserId` 留待所属模块实现。
 
 | ID 类型 | 归属 Crate | 底层表示 | 作用域与不变量 |
 | --- | --- | --- | --- |
@@ -152,7 +152,8 @@ Layer 0
 | `TxnId` | `brew-txn` | `u128` (UUIDv7) | 引擎事务，负责库级协调与恢复 |
 | `TxnId` | `brew-ledger` | `u128` (UUIDv7) | KV 事务，绑定操作和唯一决议 |
 | `TxnId` | `brew-cellar` | `u128` (UUIDv7) | 表或跨表事务，目录按此 ID 核实提交 |
-| `ColumnId` | `brew-cellar` | `u32` | 表内稳定列标识（对齐 Iceberg Field ID），仅在表元数据演进 Schema 时由 `next_column_id` 递增分配；改名与调序保留原 ID，删除后同名重建分配新 ID |
+| `ObjectId` | `brew-catalog` | UUIDv7 | SQL Schema、表和视图的稳定身份 |
+| `ColumnId` | `brew-common::schema` | `u32` | 表内稳定身份。Cellar 用 `last_column_id` 跟踪分配上界。改名和调序保留 ID，删除重建分配新 ID |
 | `CommitNumber` | `brew-cellar` | `u64` | 单条 Head Log 内稠密单调递增的提交号（`commit`），命名日志状态、批对象、Checkpoint、Floor、不确定写解析与缓存释放 pin（20 位路径格式化扩展归 `brew-cellar`） |
 | `SequenceNumber` | `brew-cellar` | `i64` | 按表独立分配的稀疏单调序列号（`seq`），有效数据行严格要求 `seq > 0`（`is_valid_row_seq()`），空表高水位为 `0`；用于行可见性、删除向量与维护 Cutoff；维护任务不抽取新 `seq` |
 | `FileId` | `brew-filesystem` | `u128`（UUIDv7） | 不可变物理文件/对象标识，供 `BufferManager` 缓存键与 `FileHandle` 物理身份使用 |
@@ -185,7 +186,7 @@ Layer 0
 ### 4.4 `LogicalType`、纯逻辑 `Schema` 与迁出契约归属总表
 
 - **`LogicalType` 与语义规则（保留于 `brew-common::types`）**：唯一权威逻辑类型定义以及统一的递归校验、真实 `is_orderable()` / `is_hashable()` 判定、无损隐式转换（禁止 `Int64`/`Int128`/`UInt64`/`Decimal128 -> Float64` 有损转换、修正 `Int128 -> Decimal128` 39 位边界、收紧 `Date32 -> TIMESTAMPTZ`、校验 `Struct` `nullable`）与包含 `Struct` 分支的 `common_supertype`。
-- **纯逻辑 `Schema` 与执行批分离（路线 B，归属 `brew-common::schema`）**：仅保留轻量逻辑元数据 `Field { name, logical_type, nullable }` 与 `Schema { fields }`，**严禁要求表级 `ColumnId` 或强制全局列名唯一**（完整支持 `SELECT e.id, m.id` 自连接同名列、`SELECT a, a` 重复投影与无 `ColumnId` 表达式派生列）；`brew-vector::Chunk` 热路径不持有 `Schema`（仅持 `columns`/`row_count`/`selection`，按需经 `validate_against(&brew_common::Schema)` 边界校验）；表级唯一 `ColumnId`、表内唯一列名、默认值、主键与约束归属 `brew-catalog` / `brew-cellar` 的 `TableDefinition` / `TableSchema`。
+- **逻辑 Schema 与表列**。`brew-common::schema` 的 `Schema` 只包含 `Field`，允许投影重名和无列号的派生字段。`Column { id: ColumnId, field: Field }` 为表列增加稳定身份。`TableEntry` 和 Cellar 表元数据分别校验各自的唯一性和约束。`brew-vector::Chunk` 只携带列、行数和选择向量，按需通过 `validate_against` 校验。
 - **迁出类型 LCA 归属总表**（彻底消除 `brew-common` 职责越界与反向命名）：
 
 | 迁出类型 / 能力 | 目标归属 Crate | 归属依据与桥接说明 |

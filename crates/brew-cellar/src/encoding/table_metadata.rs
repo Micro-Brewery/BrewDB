@@ -2,12 +2,12 @@
 
 use super::binary::{Decoder, Encoder};
 use crate::{
-    Column, ColumnId, PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder,
-    TableFeatures, TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
+    PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder, TableFeatures,
+    TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
 };
 use brew_common::{
-    BrewError, BrewResult, ConfigOptions, ErrorKind, Field, LogicalType, StructField,
-    TableConfigOverrides, TimeUnit,
+    BrewError, BrewResult, Column, ColumnId, ConfigOptions, ErrorKind, Field, LogicalType,
+    StructField, TableConfigOverrides, TimeUnit,
 };
 use std::collections::{BTreeMap, BTreeSet};
 

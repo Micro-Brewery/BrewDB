@@ -1,12 +1,12 @@
 //! Cellar table metadata wire compatibility, independent of the encoder.
 use brew_cellar::{
-    Checkpoint, Column, ColumnId, CommitNumber, GenerationId, PartitionField, PartitionSpec,
-    PartitionTransform, SortField, SortOrder, TableId, TableMetadata, TableMetadataParts,
-    TableSchema, TableState, TtlSpec,
+    Checkpoint, CommitNumber, GenerationId, PartitionField, PartitionSpec, PartitionTransform,
+    SortField, SortOrder, TableId, TableMetadata, TableMetadataParts, TableSchema, TableState,
+    TtlSpec,
 };
 use brew_common::{
-    ConfigMutability, ConfigOptions, ErrorKind, Field, LogicalType, StructField, TimeUnit,
-    config_namespace,
+    Column, ColumnId, ConfigMutability, ConfigOptions, ErrorKind, Field, LogicalType, StructField,
+    TimeUnit, config_namespace,
 };
 
 use std::num::{NonZeroU64, NonZeroUsize};

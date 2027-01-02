@@ -191,7 +191,7 @@ flowchart LR
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `TransactionManager`、`Transaction`、`MetaTransaction`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.2c-1`, `M2.4` | 内存中的完整 Vortex 文件读写与基础数组编码、`.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
 | 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.2a`–`M2.2b`, `M2.2c-2`, `M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `ManifestRoot`, `ManifestLeaf`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2e`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
+| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2e`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogNamespace`, `TableEntry`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | SQL `Parser` 入口、不可变语句/表达式 `AST` 定义与词法/语法位置 `Span` 错误契约 |
@@ -327,8 +327,8 @@ flowchart LR
 - **M2.2c-1 · Vortex 内存读写**。依赖 `M0.2` 和 `M0.3`。在 `brew-vortex` 自研完整 Vortex 文件的内存读写，支持清单所需的基础标准数组编码。保持接口通用，清单 Schema 归 Cellar。固定官方参考实现版本，对支持的子集双向交叉读写，核对类型、空值、行序和数据，拒绝截断文件和不支持的编码。
 - **M2.2c-2 · 清单编码**。依赖 `M2.2b` 和 `M2.2c-1`。`brew-cellar` 用 Cellar 原生二进制编码 `ManifestRoot` 的目录、内联条目和删除掩码。每个不可变 `ManifestLeaf` 是一个完整的 Vortex 文件，每行对应一个 `DataFile`。M2.2f 将托管叶的文件字节直接存为 Ledger 值。验证随机定位、分区裁剪、按原始行号应用删除掩码及旧快照复用。针对不同叶规模，用相同条目与 M2.2b 批量 `AddFiles` 对比编码大小、读写耗时和内存占用。
 - **M2.2d · 检查点恢复**。依赖 `M2.2c-2`。检查点内嵌表元数据和清单根，按 UUIDv7 引用独立的 Vortex 叶，验证长度、CRC32C 及恢复后的身份复用。比较完整回放与从检查点重放后缀的结果，拒绝损坏或缺失的引用。
-- **M2.2e · 逻辑模型评审**。依赖 `M2.2d`。在 `brew-catalog` 明确数据库、Schema、表和视图的身份、命名冲突、生命周期与事务可见性，区分持久注册和运行时挂载。先评审这些语义，再进入 M2.2f。
-- **M2.2f · 持久化映射**。依赖已评审的 M2.2e。设计注册记录、索引、编码、兼容性与条件更新。通过 Ledger 保存注册信息及托管 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议。不可变数据文件仍由文件系统保存。测试直接注入适配器，M3.4 接入 Engine。
+- **M2.2e · 逻辑目录契约**。依赖 `M2.2d`。在 `brew-common::schema` 共享 `Column` 和 `ColumnId`。在 `brew-catalog` 定义注册、Schema、表、视图及事务级 `Catalog` 接口。用 `cargo test -p brew-catalog` 验证身份、冲突、依赖和可见性。[单实例接入设计](design/ledger-txn.md#sql-catalog)评审通过后进入 M2.2f。
+- **M2.2f · 持久化映射**。依赖已评审的 M2.2e。用同一个 `BrewCatalog` 实例实现 `Catalog`、`CellarCatalog` 和 `TransactionManager`。设计注册记录、索引、编码、兼容性与条件更新。通过 Ledger 保存注册信息及托管 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议。不可变数据文件仍由文件系统保存。测试直接注入适配器，M3.4 接入 Engine。
   - Ledger 事务推进号段上界。托管清单根和叶由 Ledger 保存，验证并发预留、响应丢失、旧快照引用和崩溃恢复。
 - **注册验收**。重启后名称、ID 和版本一致。同名并发创建仅一方成功，删除重建获得新 ID，旧版本写入失败。拒绝损坏或不支持的注册格式。
 - **验收**：不启动独立 Catalog 即可创建库内命名空间、建表、演进 Schema、重命名、按版本加载和删除重建。重启并清空缓存后可恢复，不创建平行的 Head Log。
@@ -424,7 +424,7 @@ flowchart LR
 - **前置依赖**：`M2.3`, `M3.1`。
 - **核心交付内容**（依据 [vector-engine.md](design/vector-engine.md) 第 6 节、[ledger-txn.md](design/ledger-txn.md) 第 9 节与 [query-engine.md](design/query-engine.md) 第 2 节）：
   - `brew-parser`：完整分析 SQL、DML、DDL、`COPY`、`REWRITE`、`EXPLAIN` 词法/语法解析与不可变 AST；
-  - `brew-catalog`：`CatalogSet` 6 组命名空间隔离、三级名与 `search_path` 解析、二段名 `x.t` 歧义检测、`ResolutionFingerprint` 预备语句失效指纹、反向依赖与库内 DDL 协调；
+  - `brew-catalog`：`CatalogNamespace` 6 组命名空间隔离、三级名与 `search_path` 解析、二段名 `x.t` 歧义检测、`ResolutionFingerprint` 预备语句失效指纹、反向依赖与库内 DDL 协调；
   - `brew-functions`：核心内置标量、聚合（In-Place 紧凑字节态契约 `AggregateFunction`）、专用窗口（`WindowFunction`）与生成表函数（`TableFunction`），通过 `register_builtins` 一次性注册进 `system` Catalog（**零独立 `FunctionRegistry`**）；
   - `brew-planner`：Binder（`RelationId` + `ColumnId` 绑定、确定性类型提升重载、视图与 CTE 展开、关联子查询捕获）与强类型 `LogicalPlan` IR。
 - **强制自动化验收门禁**（[vector-engine.md](design/vector-engine.md) 第 8 节第 7 项与 [ledger-txn.md](design/ledger-txn.md) 第 10.2 节第 8 项）：

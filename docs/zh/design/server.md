@@ -143,7 +143,7 @@ pub struct SessionState {
     pub protocol: ProtocolKind,                    // BrewTapV1 | PgWireV3
     pub principal: AuthenticatedPrincipal,         // UserId, username, auth_method, peer_addr, authz_snapshot
     pub current_db: DatabaseId,
-    pub search_path: Vec<(DatabaseId, SchemaId)>,  // 首项决定默认库/Schema 与未限定 CREATE TABLE 目标
+    pub search_path: Vec<(DatabaseId, ObjectId)>,  // 首项决定默认库/Schema 与未限定 CREATE TABLE 目标
     pub temp_catalog: TempCatalog,                 // 会话私有临时表，随会话销毁释放、不持久
     pub settings: SessionConfigOverrides,          // 会话级覆盖（view_lag_ms, query_timeout_ms, profile_mode 等）
     pub txn_ctx: TransactionContext,               // brew-txn: Idle | InTransaction | Failed
@@ -359,10 +359,10 @@ pub struct SessionState {
 pub enum AuthzObject {
     System,
     Database(DatabaseId),
-    Schema(DatabaseId, SchemaId),
-    Table(DatabaseId, SchemaId, TableId),
-    Column(DatabaseId, SchemaId, TableId, ColumnId),
-    Function { db_id: DatabaseId, schema_id: SchemaId, name: String },
+    Schema(DatabaseId, ObjectId),
+    Table(DatabaseId, ObjectId, ObjectId),
+    Column(DatabaseId, ObjectId, ObjectId, ColumnId),
+    Function { db_id: DatabaseId, schema_id: ObjectId, name: String },
     Query { owner_id: UserId, query_id: QueryId },
 }
 
