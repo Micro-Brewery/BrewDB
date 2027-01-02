@@ -1,8 +1,8 @@
 //! Logical state transitions are independent of the Catalog and physical leaf layout.
 use brew_cellar::{
-    Action, Column, ColumnId, Commit, CommitNumber, DataFile, FileSeq, GenerationId, PartitionSpec,
-    SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts, TableSchema, TableState,
-    TxnId,
+    Action, Checkpoint, Column, ColumnId, Commit, CommitNumber, DataFile, FileSeq, GenerationId,
+    LeafId, PartitionSpec, SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts,
+    TableSchema, TableState, TxnId,
 };
 use brew_common::{Field, LogicalType};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -298,7 +298,16 @@ fn full_replay_matches_checkpoints_and_a_flat_model_for_100k_commits() {
         if n % 4093 == 0 || n == 100_000 {
             let floor = saved.commit().get();
             assert_state(&saved, floor, saved_seq, &saved_files);
-            let restored = saved.replay(&history[floor as usize..]).unwrap();
+            let checkpoint = saved.encode_checkpoint().unwrap();
+            let restored = checkpoint
+                .recover(
+                    start.metadata().table_id(),
+                    GENERATION,
+                    state.commit(),
+                    &history[floor as usize..],
+                )
+                .unwrap();
+            assert_eq!(restored.metadata(), state.metadata());
             assert_state(&restored, n, seq, &model);
             saved = state.checkpoint();
             assert!(std::ptr::eq(saved.manifest(), state.manifest()));
@@ -406,4 +415,126 @@ fn commit_and_sequence_number_boundaries_and_isolation() {
     assert_eq!(SequenceNumber::MAX.next_checked(), None);
     assert_eq!(SequenceNumber::MIN.checked_sub(1), None);
     assert_eq!("-5".parse::<SequenceNumber>().unwrap(), s_neg);
+}
+
+#[test]
+fn masked_leaves_keep_their_identity_across_schema_changes_and_recovery() {
+    let start = genesis();
+    let table = start.metadata().table_id();
+    let files: Vec<_> = (1..=4).map(|i| file(i, 7)).collect();
+    let append = commit(&start, 1, 7, vec![Action::AddFiles(files.clone())]);
+    let first = start.apply(&append).unwrap();
+    let before = first.encode_checkpoint().unwrap();
+    let refs = Checkpoint::leaf_refs(&before.root).unwrap();
+    assert_eq!(refs.len(), 1);
+    let leaf = &refs[0];
+    assert_eq!((leaf.id.version(), leaf.id.variant()), (7, 2));
+    assert_eq!(leaf.length, before.leaves[&leaf.id].len() as u64);
+
+    let mut parts = first.metadata().parts().clone();
+    let mut renamed = parts.schemas[0].clone();
+    renamed.id = 2;
+    renamed.columns[0].field.name = "renamed".into();
+    parts.schemas.push(renamed);
+    parts.current_schema_id = 2;
+    let change = commit(
+        &first,
+        2,
+        10,
+        vec![
+            Action::SetMetadata(Arc::new(TableMetadata::try_new(parts).unwrap())),
+            Action::RemoveFiles(vec![id(2)]),
+        ],
+    );
+    let after = first.apply(&change).unwrap().encode_checkpoint().unwrap();
+    assert_eq!(Checkpoint::leaf_refs(&after.root).unwrap(), refs);
+    assert!(Arc::ptr_eq(
+        &before.leaves[&leaf.id],
+        &after.leaves[&leaf.id]
+    ));
+    let recovered = after.recover(table, GENERATION, change.number, []).unwrap();
+    assert_eq!(recovered.metadata().current_schema().id, 2);
+    assert_state(&recovered, 2, 10, &[file(1, 7), file(3, 7), file(4, 7)]);
+    let again = recovered.encode_checkpoint().unwrap();
+    let via_suffix = before
+        .recover(table, GENERATION, change.number, [&change])
+        .unwrap();
+    assert_eq!(via_suffix.encode_checkpoint().unwrap().root, after.root);
+    assert_eq!(again.root, after.root);
+    assert_eq!(again.leaves, after.leaves);
+    let repacked = recovered.recluster().unwrap().encode_checkpoint().unwrap();
+    assert_eq!(repacked.leaves.len(), 1);
+    assert!(!repacked.leaves.contains_key(&leaf.id));
+    let original = before
+        .recover(table, GENERATION, append.number, [])
+        .unwrap();
+    assert_state(&original, 1, 7, &files);
+}
+
+#[test]
+fn recovery_requires_matching_objects_identity_and_exact_suffix() {
+    let start = genesis();
+    let table = start.metadata().table_id();
+    let append = commit(
+        &start,
+        1,
+        3,
+        vec![Action::AddFiles((1..=6).map(|i| file(i, 3)).collect())],
+    );
+    let checkpoint = start.apply(&append).unwrap().encode_checkpoint().unwrap();
+    let target = append.number;
+    let recover = |c: &Checkpoint| c.recover(table, GENERATION, target, []);
+    assert_eq!(recover(&checkpoint).unwrap().manifest().len(), 6);
+    let refs = Checkpoint::leaf_refs(&checkpoint.root).unwrap();
+    let mut missing = checkpoint.clone();
+    let key = refs[0].id;
+    let detached = missing.leaves.remove(&key).unwrap();
+    missing.leaves.insert(LeafId::new_v7(), detached);
+    assert!(recover(&missing).is_err());
+    let mut swapped = checkpoint.clone();
+    swapped
+        .leaves
+        .insert(key, checkpoint.leaves[&refs[1].id].clone());
+    assert!(recover(&swapped).is_err());
+    let mut corrupt = checkpoint.clone();
+    Arc::make_mut(corrupt.leaves.get_mut(&key).unwrap())[0] ^= 1;
+    assert!(recover(&corrupt).is_err());
+    let mut truncated = checkpoint.clone();
+    truncated.root.pop();
+    assert!(Checkpoint::leaf_refs(&truncated.root).is_err());
+    assert!(recover(&truncated).is_err());
+
+    let other = GenerationId(NonZeroU64::new(2).unwrap());
+    assert!(
+        checkpoint
+            .recover(TableId::new_v7(), GENERATION, target, [])
+            .is_err()
+    );
+    assert!(checkpoint.recover(table, other, target, []).is_err());
+    let remove = commit(&start, 2, 4, vec![Action::RemoveFiles(vec![id(1)])]);
+    let gap = commit(&start, 3, 5, vec![Action::RemoveFiles(vec![id(2)])]);
+    for (end, suffix) in [
+        (CommitNumber::ZERO, vec![]),
+        (remove.number, vec![]),
+        (target, vec![&remove]),
+        (gap.number, vec![&gap]),
+        (remove.number, vec![&append, &remove]),
+    ] {
+        assert!(checkpoint.recover(table, GENERATION, end, suffix).is_err());
+    }
+}
+
+#[test]
+fn checkpoint_restores_a_thousand_leaves_and_an_inline_tail() {
+    let start = genesis();
+    let files: Vec<_> = (1..=3 * 1024 + 1).map(|i| file(i, 8)).collect();
+    let append = commit(&start, 1, 8, vec![Action::AddFiles(files.clone())]);
+    let checkpoint = start.apply(&append).unwrap().encode_checkpoint().unwrap();
+    let refs = Checkpoint::leaf_refs(&checkpoint.root).unwrap();
+    assert_eq!(refs.len(), 1024);
+    assert_eq!(checkpoint.leaves.len(), refs.len());
+    let restored = checkpoint
+        .recover(append.table_id, GENERATION, append.number, [])
+        .unwrap();
+    assert_state(&restored, 1, 8, &files);
 }

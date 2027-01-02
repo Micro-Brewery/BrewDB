@@ -8,6 +8,13 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+brew_common::define_uuid_v7_id!(
+    /// Stable identity of one immutable Vortex manifest leaf, independent
+    /// of its position and visibility in any particular checkpoint.
+    LeafId,
+    ordered = false
+);
+
 pub(crate) type Partition<'a> = (u32, &'a [Option<Vec<u8>>]);
 
 pub(crate) fn partition(file: &DataFile) -> Partition<'_> {

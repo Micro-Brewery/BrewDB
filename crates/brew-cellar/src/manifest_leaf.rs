@@ -1,5 +1,5 @@
 //! Physical file rows borrow either the small inline tail or a sealed column batch.
-use crate::manifest::{Partition, partition};
+use crate::manifest::{LeafId, Partition, partition};
 use crate::{DataFile, FileSeq, GenerationId, SequenceNumber};
 use brew_vector::{Chunk, Data, Form, ScalarValue};
 use std::{
@@ -18,6 +18,8 @@ pub(crate) struct EncodedLeaf {
 #[derive(Debug)]
 pub(crate) struct ManifestLeaf {
     pub(crate) chunks: Vec<Chunk>,
+    // Shared by every root referencing this leaf, including masked variants.
+    pub(crate) id: OnceLock<LeafId>,
     pub(crate) encoded: OnceLock<EncodedLeaf>,
     pub(crate) min: FileSeq,
     pub(crate) max: FileSeq,
