@@ -4,7 +4,7 @@
 
 > **Target architecture.** Cellar defines one catalog contract. Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-ledger`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
-This is the fourth subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md), Sections 1, 3, 5, and 6 of [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource/data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready specification for `brew-ledger`, `brew-txn`, `brew-cellar` (transaction and concurrency protocol plane), and `brew-catalog`. It covers Store Contract (C1–C9), `cellar/v1/` storage layout and Protobuf encoding, Head/Window/Batch/Copy Rule, uncertain writes, lease fencing, read path and dual numbering (`commit` vs `seq`), cross-table 2PC and consistency boundaries, concurrent writers and maintenance beside the writer, SQL Catalog coordination, protocol invariants (I1–I16), and model-checking plus fault-injection acceptance criteria.
+This is the fourth subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md), Sections 1, 3, 5, and 6 of [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource/data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready specification for `brew-ledger`, `brew-txn`, `brew-cellar` (transaction and concurrency protocol plane), and `brew-catalog`. It covers Store Contract (C1–C9), `cellar/v1/` storage layout and native Cellar binary encoding, Head/Window/Batch/Copy Rule, uncertain writes, lease fencing, read path and dual numbering (`commit` vs `seq`), cross-table 2PC and consistency boundaries, concurrent writers and maintenance beside the writer, SQL Catalog coordination, protocol invariants (I1–I16), and model-checking plus fault-injection acceptance criteria.
 
 ## 1. Metadata ownership and commit boundaries
 
@@ -123,13 +123,15 @@ During startup, pass the service registry to `MemoryLedger::with_metrics` or the
 - `ledger.fenced` records the first observation of native `Closed(Fenced)` per registered handle. An idle handle may only record it on the next call or close. `ledger.durable_wait` covers the native durability wait during publication. These intervals can overlap other calls. The [Slate adapter](../../../crates/brew-ledger-slate/src/metrics.rs) reads one native snapshot per collection and aggregates compactor workers. Fixed labels cover cache outcomes, entry kinds and GC resources. No keys, prefixes, attempts or worker IDs enter the registry.
 - Enable [key operations](../../../crates/brew-filesystem/src/metrics.rs) with `with_metrics` on a local, memory or S3 mount before sharing it. Count completed primitives, errors including failed conditions, latency in nanoseconds and successful payload bytes. A composite operation can issue several primitives. The S3 HTTP counter includes probes and retries. Use interval deltas on a dedicated mount to measure amplification. Background maintenance can contribute to the same window. See the [measurements](../../perf/6-ledger.md).
 
-#### M2.2 · Catalog semantics before persistence
+#### M2.2 · Cellar encoding and catalog persistence
 
 M1 Ledger provides generic keys, namespaces, snapshots, conditional transactions and decision lookup. `DatabaseId` isolates storage scopes. Database registration records, business indexes and their encoding remain outside M1.
 
-M2.2a reviews logical models for databases, schemas, tables and views in `brew-catalog`. Define identity, naming conflicts, dependencies, lifecycle and transaction visibility. Distinguish SQL catalog objects, registration data needed for recovery and live attachments.
+M2.2a–d define [table metadata](cellar.md#cellar-metadata), commit, manifest and checkpoint encoding in `brew-cellar`. Verify recovery before managed catalog integration. Ledger stores opaque bytes.
 
-M2.2b derives persistence from the approved semantics. Separate durable facts from rebuildable state before selecting records, indexes, version compatibility and atomic update conditions. Introduce separate persistence types only where the mapping requires them. Keep SQL models out of the generic Ledger interface.
+M2.2e reviews logical models for databases, schemas, tables and views in `brew-catalog`. Define identity, naming conflicts, dependencies, lifecycle and transaction visibility. Distinguish SQL catalog objects, registration data needed for recovery and live attachments.
+
+M2.2f derives persistence from the approved semantics. Separate durable facts from rebuildable state before selecting records, indexes, version compatibility and atomic update conditions. Introduce separate persistence types only where the mapping requires them. Keep SQL models out of the generic Ledger interface.
 
 **M3.4 assembly**. In `brew-engine`, `DatabaseManager` opens and reuses an `AttachedDatabase` on demand. Detach releases only the runtime attachment. A private constructor dispatches by engine name. Cellar starts with managed `BrewCatalog` and will select `ObjectNativeCatalog` by property when standalone mode lands. Both use the same Cellar engine. Opening an unknown engine fails. Defer a separate factory and extension registry.
 
@@ -216,8 +218,8 @@ All databases and tables live under `<location>/cellar/v1/` using prefix-isolate
 │   └── consumer-<slot>-<digest>.json          # Multi-table consumer-slot write-unit lease (and its -request.json handoff)
 ├── transactions/
 │   └── <txn_id>/
-│       ├── intent                             # Cross-table 2PC intent (Protobuf): participants, lease generations, deadline
-│       └── decision                           # Cross-table 2PC unique decision (Protobuf, create-if-absent: Commit | Abort)
+│       ├── intent                             # Cross-table 2PC intent (native Cellar binary): participants, lease generations, deadline
+│       └── decision                           # Cross-table 2PC unique decision (native Cellar binary, create-if-absent: Commit | Abort)
 └── tables/
     └── <slug>-<uuidv7>/                       # Independent per-table folder and Head Log (recreate mints a fresh folder)
         ├── head                               # Mutable, CAS only: format, features, incarnation, commit, window, batches, floor, floor_checkpoint, newest_payload, lease
@@ -251,11 +253,11 @@ Naming invariants:
 - **Future owner prefix for concurrent writers:** When multiple write units create objects concurrently on one table, names include `<kind><unit>.<generation>` so distinct units or generations never collide.
 - **Relative placement path:** Tables inside `location` store `tables/<slug>-<uuidv7>/data` relative to `location` and resolve against the open URL so copied or relocated storage remains self-contained.
 
-### 3.2 Encoding specification (Protobuf `prost` + JSON Lease)
+### 3.2 Encoding specification (native Cellar binary + JSON Lease)
 
 | Object class | Encoding | Evolution and validation rules |
 | --- | --- | --- |
-| `head`, Record, `wal/` Batch, Checkpoint, `transactions/<id>/{intent,decision}` | **Protocol Buffers (`prost`)** | ① **Single-encode raw-byte copy:** Because Protobuf encoding is non-canonical, `head` and batches preserve original encoded record bytes and sealers copy raw bytes without re-encoding; ② **No `map` fields and no floats:** Use sorted `repeated` entries instead of maps and forbid `float`/`double` in protocol messages; ③ **Separate zero vs. absent:** Any field where `0` differs from unset must be `optional`; ④ **Fail-closed on unknown Action/Feature/Format:** Readers encountering an unknown `format`, required reader feature, or Action must refuse the table immediately and never skip (I11); ⑤ **New validation rules live on the Writer build path, NEVER in `apply` replay:** `apply` must replay historical logs and checkpoints cleanly; newly tightened checks run when constructing new records |
+| `head`, Record, `wal/` Batch, Checkpoint, `transactions/<id>/{intent,decision}` | **Native Cellar binary** | Share encoding primitives across object-specific layouts. Preserve original record bytes in Head and Batch and copy them unchanged when sealing. Sort map entries, exclude floating-point protocol fields and distinguish zero from absence. Reject unknown formats, required reader features or Actions (I11). Enforce new write constraints during record construction so `apply` can replay historical logs and checkpoints. |
 | `leases/*.json`, `<lease>-request.json` | **JSON** | Human-readable for operational diagnostics; holds instance identity, process ID, lease `generation`, handoff target, and request ID |
 
 **Per-table format evolution (`format` + `features`):**
@@ -282,7 +284,7 @@ Naming invariants:
 | `file_seq_high_water` | Largest reserved file number on a table Head, initially zero | Fence by lease and CAS against the previous value. A reservation alone changes the Head version and bound without advancing commit or seq. Subsequent writes preserve the latest bound. |
 | `lease` | Generation (`LeaseGeneration`) of the primary writer lease | One takeover CAS bumps `lease` and fences every stale writer immediately; maintenance/concurrent-writer unit generations live in table state |
 
-Each record carries `cas_nonce`, the writer's `lease` generation, and its payload (Cellar Protobuf Actions, Guards, and the relative key, length, and BLAKE3 digest of every referenced blob). Per-table `seq` high-water marks, unresolved `Prepare` reservations, and source positions live in table state rather than top-level Head fields so the Head does not grow with partitions or transactions.
+Each record carries `cas_nonce`, the writer's `lease` generation, and its payload (Cellar Actions, Guards, and the relative key, length, and BLAKE3 digest of every referenced blob). Per-table `seq` high-water marks, unresolved `Prepare` reservations, and source positions live in table state rather than top-level Head fields so the Head does not grow with partitions or transactions.
 
 The standalone backend uses a private `cas_nonce` for each physical conditional write and keeps it stable on identical resends. Prepare and Resolve share a logical Cellar `txn_id` but require separate evidence of publication.
 
@@ -434,7 +436,7 @@ Core invariants:
 - **Single-table transaction:** Encoded as **one atomic record** on that table's Head Log, ordered and accepted by a single Head CAS.
 - **Multi-table transaction across tables:** Executed via 5-step 2PC over `transactions/<id>/{intent,decision}` and each participant's Head Log:
 
-1. **Write Intent:** The coordinator writes `transactions/<id>/intent` (Protobuf) listing every participating table, the lease `generation` it holds on each, and its deadline (internal constant **`60 s`**).
+1. **Write Intent:** The coordinator writes `transactions/<id>/intent` (native Cellar binary) listing every participating table, the lease `generation` it holds on each, and its deadline (internal constant **`60 s`**).
 2. **Per-table `Prepare`:** Under the lease generation named in `intent`, the coordinator CASes a `Prepare` record onto each participant's Head. Acceptance requires the record's guards to hold and **no unresolved `Prepare` with an intersecting footprint**. While unresolved: ① the footprint remains **reserved**, rejecting intersecting writes or `Prepare`s (`Resolve` does not re-evaluate mutable guards); ② prepared actions remain invisible to readers; ③ maintenance delete-clearing cutoffs on that table are capped strictly below the `Prepare`'s lowest `seq` (Cutoff Cap); ④ referenced files/DVs/blobs are protected from GC and orphan sweeps, and Checkpoints persist unresolved `Prepare`s.
 3. **Unique `Decide` (`create-if-absent`):** Once every participant accepts `Prepare`, the coordinator writes `transactions/<id>/decision = Commit` via `put_immutable`. If `Commit` is not confirmed before the `60 s` deadline, the coordinator abandons in-flight attempts and records `Abort`; any process may record `Abort` after the deadline or once every participant's Head `lease` has advanced past the intent's generation (guaranteeing no further `Prepare` can land). `create-if-absent` ensures exactly one outcome.
 4. **Per-table `Resolve`:** The coordinator or any recovery process reads `decision` and writes a `Resolve` record onto each participant (**no lease-generation guard**; accepted iff an unresolved `Prepare` with matching `txn_id` and footprint exists, exempting only that `Prepare`'s own reservation). **`Resolve` copies the decision into the table's log so readers never consult `decision`**, preserving deterministic log replay (I6, I8).
@@ -449,7 +451,7 @@ Core invariants:
 
 A session owns a separate `TransactionContext`. One `MetaTransaction` manages each transaction with one stable `brew_txn::TxnId`. M1.4 implements the `brew-txn` contract. M3.4 integrates Session. Background work can use the database protocol directly.
 
-- **Database protocol**. Open a transaction on first access through its `TransactionManager` and reuse it by `DatabaseId`. Async commit and rollback consume the database `Transaction`. A recreated manager can resolve the original `TxnId` after restart. Ledger is an integration test backend only. Evaluate generic DDL participation in M2.2.
+- **Database protocol**. Open a transaction on first access through its `TransactionManager` and reuse it by `DatabaseId`. Async commit and rollback consume the database `Transaction`. A recreated manager can resolve the original `TxnId` after restart. Ledger is an integration test backend only. Evaluate generic DDL participation in M2.2f.
 - **Write boundary**. Multiple databases may be read without a shared cross-database snapshot. Engine declares access before mutation. A second persistent writer triggers full rollback. Session temporary writes do not occupy the persistent slot. Database implementations own atomic multi-table writes.
 - **Session state**. `SessionState` covers `Idle`, `InTransaction` and `Failed`. Autocommit ends each statement. In an explicit transaction, parsing, binding, execution errors or cancellation after Engine accepts SQL trigger immediate abort and cleanup. Keep the failed state until rollback or commit acknowledgement. The latter must report that nothing committed. Framing and authentication failures before statement admission leave session state unchanged.
 - **Transaction state**. `TxnState` moves from `Active` to `Committing` and then `Committed` on success. Rollback passes through `Aborting` to `Aborted`. A definitive write conflict or constraint rejection moves directly from `Committing` to `Aborted`. Fencing alone cannot establish rejection. An uncertain commit enters `OutcomeUnknown`. Retain the writer and transaction identity after a lost reply and resolve by original ID. Missing decisions and lookup errors never establish rollback.

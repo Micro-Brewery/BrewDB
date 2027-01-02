@@ -52,7 +52,7 @@ DatabaseManager loads database registrations from BrewDB Ledger and opens databa
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions, attached databases, and background maintenance (Head Log batch sealing/checkpointing, Mem-tier Seal/Checkpoint, Data/Index Compaction, TTL, and 3-part GC), managing the shared Worker Pool, memory and I/O budgets, and profiling events. |
 | `brew-filesystem` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. |
-| Cellar | In standalone mode builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC: defines Protobuf Actions and deterministic `state.apply(&commit)`, manifest checkpoints, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
+| Cellar | In standalone mode builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC: defines binary Actions and deterministic `state.apply(&commit)`, manifest checkpoints, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
 | Catalog (SQL Catalog) | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. The first release allows cross-database reads and limits persistent writes to one attached database per transaction.
@@ -436,7 +436,7 @@ Native point lookups resolve visibility from PK Put/Delete at a pinned snapshot,
 
 ### Full-table primary-key LSM-SST (`primary_key_lsm_v1`) and write path
 
-Cellar retains BrewDB's in-house **4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`)** (not replaced by lightweight PK keyset blobs or optional `_lookup_index`), hosting its L0/L1+ `SortedRun` metadata in Head Log Protobuf Actions (`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`) and checkpoint `TableState`. Each L1+ level holds non-overlapping SSTs split by order-preserving full-key byte encoding, featuring 16-key restart prefix compression, 10 bits/key Bloom/Ribbon Filters, two-level sparse indexes, and `"CPKS"` footers; locators carry `(op, FileSeq, RowIdx, seq)` resolved by per-table `seq`. Optional secondary skipping segments (e.g., `3-gram` signatures) reside under `index/sec/` with full-scan fallback.
+Cellar retains BrewDB's in-house **4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`)** (not replaced by lightweight PK keyset blobs or optional `_lookup_index`), hosting its L0/L1+ `SortedRun` metadata in Head Log binary Actions (`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`) and checkpoint `TableState`. Each L1+ level holds non-overlapping SSTs split by order-preserving full-key byte encoding, featuring 16-key restart prefix compression, 10 bits/key Bloom/Ribbon Filters, two-level sparse indexes, and `"CPKS"` footers; locators carry `(op, FileSeq, RowIdx, seq)` resolved by per-table `seq`. Optional secondary skipping segments (e.g., `3-gram` signatures) reside under `index/sec/` with full-scan fallback.
 
 ### Partitioning, sorting, and explicit time-column TTL
 
@@ -452,7 +452,7 @@ Metadata-only Schema Evolution keyed by stable `ColumnId(u32)` supports frozen `
 
 ### Cellar format evolution and fail-closed compatibility
 
-`head.format`, `head.features` (`newest-payload`, `vortex_core_v1`, `vortex_brew_ext_v1`, `primary_key_lsm_v1`, `global_dictionary_v1`, etc.), and Protobuf Actions enforce strict **Fail-Closed** rules:
+`head.format`, `head.features` (`newest-payload`, `vortex_core_v1`, `vortex_brew_ext_v1`, `primary_key_lsm_v1`, `global_dictionary_v1`, etc.), and binary Actions enforce strict **Fail-Closed** rules:
 1. Readers encountering an unknown `format`, `features` entry, or Action immediately refuse the table without skipping (I11);
 2. Newly tightened validation checks live on the Writer build path, never in `apply` replay, keeping historical logs and Checkpoints replayable;
 3. Software upgrades never silently rewrite table features; explicit per-table feature upgrades commit atomically with implicit downgrade prohibited.
@@ -578,7 +578,7 @@ Run acceptance tests against one standalone service process. The first release d
 | TTL publication and reclamation | Test an unpartitioned table, whole partitions, and partial expiry. During batched cleanup append expired rows and correct an old row into the retention window. Verify occupied keys before cleanup, matching lookups and scans after each batch, and preservation of concurrent appends outside the batch and the corrected row. Retain dependencies for old snapshots. |
 | Column identity and types | Add a column with initial value 1 and change the write default to 2. Before and after manual rewrite, verify 1 for old rows, 2 for new rows omitting the column, and unchanged explicit NULLs. Rename without losing values, then drop and recreate without inheriting old data. Check safe integer widening and rejection of incompatible dependencies. |
 | Order evolution | Change the sort key and retain existing files. Verify that all new files follow the new order. Compact a subset and check actual file orders, globally ordered query results, and key locations without rewriting unselected files. |
-| Format compatibility and protocol model checking | Simulate unknown `format`, unknown `features`, or unknown Protobuf Actions and verify fail-closed refusal; run Stateright-style positive + negative control model checks and trace replays for I1–I16, confirming that removing any safeguard deterministically triggers the target violation. |
+| Format compatibility and protocol model checking | Simulate unknown `format`, unknown `features`, or unknown binary Actions and verify fail-closed refusal; run Stateright-style positive + negative control model checks and trace replays for I1–I16, confirming that removing any safeguard deterministically triggers the target violation. |
 
 ### Memory, cache, and I/O acceptance scenarios
 

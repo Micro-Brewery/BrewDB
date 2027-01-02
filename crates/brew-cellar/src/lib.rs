@@ -5,6 +5,7 @@
 mod catalog;
 mod commit;
 mod data_file;
+mod encoding;
 mod manifest;
 mod snapshot;
 mod table;

@@ -221,7 +221,10 @@ pub struct TableMetadataParts {
 /// Immutable metadata validated for reading. Writers must also call
 /// [Self::validate_write] to check any additional write requirements.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableMetadata(TableMetadataParts);
+pub struct TableMetadata {
+    parts: TableMetadataParts,
+    pub(crate) unknown_sections: bool,
+}
 
 impl TableMetadata {
     pub fn try_new(parts: TableMetadataParts) -> BrewResult<Self> {
@@ -245,9 +248,12 @@ impl TableMetadata {
             return Err(BrewError::invalid_input("nil table ID"));
         }
         validate_schemas(&parts)?;
-        let table = Self(parts);
+        let table = Self {
+            parts,
+            unknown_sections: false,
+        };
         let current = table.current_schema();
-        if let Some(ttl) = &table.0.ttl {
+        if let Some(ttl) = &table.parts.ttl {
             let field = current.require(ttl.timestamp_column_id)?;
             if ttl.retention_ms == 0
                 || field.nullable
@@ -259,32 +265,44 @@ impl TableMetadata {
             }
         }
         let mut ids = BTreeSet::new();
-        for spec in &table.0.partition_specs {
-            if !ids.insert(spec.id) || !table.0.schemas.iter().any(|s| spec.validate(s).is_ok()) {
+        for spec in &table.parts.partition_specs {
+            if !ids.insert(spec.id) || !table.parts.schemas.iter().any(|s| spec.validate(s).is_ok())
+            {
                 return Err(BrewError::invalid_input(
                     "duplicate or invalid partition spec",
                 ));
             }
         }
         table
-            .partition_spec(table.0.default_partition_spec_id)
+            .partition_spec(table.parts.default_partition_spec_id)
             .ok_or_else(|| BrewError::invalid_input("missing default partition spec"))?
             .validate(current)?;
         ids.clear();
-        for order in &table.0.sort_orders {
-            if !ids.insert(order.id) || !table.0.schemas.iter().any(|s| order.validate(s).is_ok()) {
+        for order in &table.parts.sort_orders {
+            if !ids.insert(order.id)
+                || !table
+                    .parts
+                    .schemas
+                    .iter()
+                    .any(|s| order.validate(s).is_ok())
+            {
                 return Err(BrewError::invalid_input("duplicate or invalid sort order"));
             }
         }
         table
-            .sort_order(table.0.default_sort_order_id)
+            .sort_order(table.parts.default_sort_order_id)
             .ok_or_else(|| BrewError::invalid_input("missing default sort order"))?
             .validate(current)?;
         Ok(table)
     }
 
     pub fn validate_write(&self) -> BrewResult<()> {
-        if let Some(feature) = self.0.features.writer.first() {
+        if self.unknown_sections {
+            return Err(BrewError::unsupported(
+                "cannot rewrite unknown metadata sections",
+            ));
+        }
+        if let Some(feature) = self.parts.features.writer.first() {
             return Err(BrewError::unsupported(format!(
                 "required writer feature {feature}"
             )));
@@ -293,29 +311,29 @@ impl TableMetadata {
     }
 
     pub fn parts(&self) -> &TableMetadataParts {
-        &self.0
+        &self.parts
     }
     pub fn table_id(&self) -> TableId {
-        self.0.table_id
+        self.parts.table_id
     }
     pub fn primary_key(&self) -> &[ColumnId] {
-        &self.0.primary_key
+        &self.parts.primary_key
     }
     pub fn current_schema(&self) -> &TableSchema {
-        self.0.schemas.last().expect("validated current schema")
+        self.parts.schemas.last().expect("validated current schema")
     }
     pub fn schema(&self, id: u32) -> Option<&TableSchema> {
-        self.0
+        self.parts
             .schemas
             .binary_search_by_key(&id, |s| s.id)
             .ok()
-            .map(|i| &self.0.schemas[i])
+            .map(|i| &self.parts.schemas[i])
     }
     pub fn partition_spec(&self, id: u32) -> Option<&PartitionSpec> {
-        self.0.partition_specs.iter().find(|s| s.id == id)
+        self.parts.partition_specs.iter().find(|s| s.id == id)
     }
     pub fn sort_order(&self, id: u32) -> Option<&SortOrder> {
-        self.0.sort_orders.iter().find(|s| s.id == id)
+        self.parts.sort_orders.iter().find(|s| s.id == id)
     }
 }
 

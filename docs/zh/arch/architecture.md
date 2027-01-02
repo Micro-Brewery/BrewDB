@@ -52,7 +52,7 @@ DatabaseManager 从 BrewDB Ledger 恢复数据库注册信息，按需打开数�
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
-| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `state.apply(&commit)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
+| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 二进制 Action 与确定性 `state.apply(&commit)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
 | Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
@@ -436,7 +436,7 @@ Cellar 的每个数据对象对应单表的一个不可变 `.vortex` 文件。Br
 
 ### 全表主键 LSM-SST（`primary_key_lsm_v1`）与写入路径
 
-Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）**（不替换为轻量主键集合 Blob 或可选 `_lookup_index`），其 L0/L1+ `SortedRun` 元数据托管于 Head Log Protobuf Action（`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`）与检查点的 `TableState` 中。每层 L1+ SST 键范围严格互不重叠，按完整复合主键的保序字节编码切分，单 SST 内含 16 键重启点前缀压缩、10 bits/key Bloom/Ribbon Filter、两级稀疏索引与 `"CPKS"` 尾块；定位值记录 `(op, FileSeq, RowIdx, seq)` 并按表内 `seq` 判定可见性。可选二级加速段（如 `3-gram` 签名）存放在 `index/sec/` 并声明带回退路径的可选特性。
+Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）**（不替换为轻量主键集合 Blob 或可选 `_lookup_index`），其 L0/L1+ `SortedRun` 元数据托管于 Head Log 二进制 Action（`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`）与检查点的 `TableState` 中。每层 L1+ SST 键范围严格互不重叠，按完整复合主键的保序字节编码切分，单 SST 内含 16 键重启点前缀压缩、10 bits/key Bloom/Ribbon Filter、两级稀疏索引与 `"CPKS"` 尾块；定位值记录 `(op, FileSeq, RowIdx, seq)` 并按表内 `seq` 判定可见性。可选二级加速段（如 `3-gram` 签名）存放在 `index/sec/` 并声明带回退路径的可选特性。
 
 ### 分区、排序与显式时间列 TTL
 
@@ -452,7 +452,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 
 ### Cellar 格式演进与 Fail-Closed 兼容性
 
-`head.format` 与 `head.features`（包含 `newest-payload`、`vortex_core_v1`、`vortex_brew_ext_v1`、`primary_key_lsm_v1`、`global_dictionary_v1` 等）以及 Protobuf Action 严格执行 **Fail-Closed**：
+`head.format` 与 `head.features`（包含 `newest-payload`、`vortex_core_v1`、`vortex_brew_ext_v1`、`primary_key_lsm_v1`、`global_dictionary_v1` 等）以及 二进制 Action 严格执行 **Fail-Closed**：
 1. 遇到不识别的 `format`、`features` 或 Action 必须立即拒绝打开该表，严禁静默跳过（I11）；
 2. 新版本收紧的约束校验仅放 Writer 构建期，绝不放 `apply` 回放期，确保历史日志与 Checkpoint 平滑可读；
 3. 升级软件不隐式改写存量表特性，表级特性升级按表原子提交并禁止隐式降级。
@@ -578,7 +578,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 | TTL 发布与回收 | 覆盖未分区表、整分区和部分行过期。分批清理期间并发追加已到期行并更正旧行至保留期内。验证清理前仍占用主键，每批发布后新快照的点查与扫描一致，未选中的追加和更正后的有效行不被误删。旧快照释放前保留所需对象。 |
 | 列身份和类型 | 加列时补 1，将写入默认值改为 2。手动重写前后检查旧行仍为 1，新写入省略该列时为 2，显式 NULL 不变。改名后验证值不变，删除并同名重建不能读回旧值。验证普通整数安全扩宽和依赖不兼容时拒绝发布。 |
 | 排序规则演进 | 更换排序键后保留原文件，验证所有新文件符合新顺序。选取部分旧文件整理，核对文件排序属性、全局排序查询和主键定位，确认未选文件无需改写。 |
-| 格式兼容性与协议模型检验 | 模拟未知 `format`、未知 `features` 或未知 Protobuf Action，核对全部 Fail-Closed 拒绝；对 I1–I16 执行 Stateright 风格正例 + 负例对照模型检验与 Trace 回放，确认移除任一安全护栏均确定性触发对应违例。 |
+| 格式兼容性与协议模型检验 | 模拟未知 `format`、未知 `features` 或未知 二进制 Action，核对全部 Fail-Closed 拒绝；对 I1–I16 执行 Stateright 风格正例 + 负例对照模型检验与 Trace 回放，确认移除任一安全护栏均确定性触发对应违例。 |
 
 ### 内存、缓存与 I/O 验收场景
 
