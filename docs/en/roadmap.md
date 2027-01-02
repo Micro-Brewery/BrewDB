@@ -318,7 +318,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M2.2` · Cellar encoding, logical catalog models and BrewCatalog persistence
 
 - **M2.2a · Table metadata encoding**. Requires `M2.1`. Implement the native [TableMetadata](design/cellar.md#cellar-metadata) binary format in `brew-cellar` with a fixed header, CRC32C and sequential tag-length-payload sections. Run `cargo test --locked -p brew-cellar` for golden bytes, deterministic round trips, compatibility and corrupt inputs.
-- **M2.2b · Commit encoding**. Reuse binary primitives for dedicated Commit, Action and batched DataFile layouts. Verify single and bulk writes, action order, replacement groups and rejection of unknown actions.
+- **M2.2b · Commit encoding**. Reuse binary primitives for dedicated Commit, Action and batched DataFile layouts. Verify single and bulk writes, action order, replacement groups and rejection of unknown actions. Run `cargo test --locked -p brew-cellar --test commit_encoding --test table_state` for golden bytes and full and suffix replay of 100,000 decoded commits.
 - **M2.2c · Manifest encoding**. Define the ManifestRoot directory and ManifestLeaf layout. Verify random access, partition pruning and removal masks keyed by original positions.
 - **M2.2d · Checkpoint recovery**. Encode checkpoints and immutable object references. Compare full replay with checkpoint plus suffix replay and reject corrupt or missing references.
 - **M2.2e · Logical model review**. Requires `M2.2d`. In `brew-catalog`, define identity, naming conflicts, lifecycle and transaction visibility for databases, schemas, tables and views. Separate durable registration from live attachments. Review these semantics before M2.2f.

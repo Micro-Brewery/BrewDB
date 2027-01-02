@@ -318,7 +318,7 @@ flowchart LR
 #### `M2.2` · Cellar 编码、Catalog 逻辑模型与 BrewCatalog 持久化映射
 
 - **M2.2a · 表元数据编码**。依赖 `M2.1`。在 `brew-cellar` 实现 [TableMetadata](design/cellar.md#cellar-metadata) 的原生二进制格式，使用固定对象头、CRC32C 和按序排列的标签、长度与载荷。运行 `cargo test --locked -p brew-cellar`，验证固定字节样例、确定性往返、兼容性与损坏输入。
-- **M2.2b · 提交编码**。复用基础读写逻辑，为 Commit、Action 与批量 DataFile 设计专用布局。验证单文件和批量写入、动作顺序、替换分组和未知动作拒绝。
+- **M2.2b · 提交编码**。复用基础读写逻辑，为 Commit、Action 与批量 DataFile 设计专用布局。验证单文件和批量写入、动作顺序、替换分组和未知动作拒绝。 运行 `cargo test --locked -p brew-cellar --test commit_encoding --test table_state`，验证固定字节样例并对十万次提交的解码结果执行全量和后缀回放。
 - **M2.2c · 清单编码**。定义 ManifestRoot 目录和 ManifestLeaf 布局。验证随机定位、分区裁剪和原始位置对应的删除掩码。
 - **M2.2d · 检查点恢复**。编码检查点和不可变对象引用。比较完整回放与从检查点重放后缀的结果，拒绝损坏或缺失的引用。
 - **M2.2e · 逻辑模型评审**。依赖 `M2.2d`。在 `brew-catalog` 明确数据库、Schema、表和视图的身份、命名冲突、生命周期与事务可见性，区分持久注册和运行时挂载。先评审这些语义，再进入 M2.2f。

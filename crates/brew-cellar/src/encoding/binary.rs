@@ -5,8 +5,8 @@ use brew_common::{BrewError, BrewResult};
 const MAGIC: &[u8; 4] = b"CLLR";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 16;
-const MAX_BYTES: usize = 16 << 20;
-const MAX_ITEMS: usize = 65_536;
+pub(super) const MAX_BYTES: usize = 16 << 20;
+pub(super) const MAX_ITEMS: usize = 65_536;
 
 const CRC_TABLE: [u32; 256] = {
     let mut table = [0; 256];
@@ -53,7 +53,7 @@ impl Encoder {
         Ok(self.0)
     }
 
-    fn check_size(&self, extra: usize) -> BrewResult<()> {
+    pub(super) fn check_size(&self, extra: usize) -> BrewResult<()> {
         if self.0.len().saturating_add(extra) > MAX_BYTES {
             return Err(BrewError::invalid_input(
                 "Cellar metadata exceeds size limit",
@@ -72,7 +72,11 @@ impl Encoder {
         self.bytes(&v.to_le_bytes());
     }
 
-    fn length(&mut self, mut n: usize) {
+    fn length(&mut self, n: usize) {
+        self.varint(n as u64);
+    }
+
+    pub(super) fn varint(&mut self, mut n: u64) {
         while n >= 128 {
             self.byte(n as u8 | 0x80);
             n >>= 7;
@@ -93,6 +97,20 @@ impl Encoder {
         self.check_size(s.len())?;
         self.length(s.len());
         self.bytes(s.as_bytes());
+        Ok(())
+    }
+
+    /// Backpatch the fixed width after writing directly into the parent.
+    pub(super) fn framed(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> BrewResult<()>,
+    ) -> BrewResult<()> {
+        let start = self.0.len();
+        self.u32(0);
+        write(self)?;
+        self.check_size(0)?;
+        let len = (self.0.len() - start - 4) as u32;
+        self.0[start..start + 4].copy_from_slice(&len.to_le_bytes());
         Ok(())
     }
 
@@ -141,7 +159,7 @@ impl<'a> Decoder<'a> {
         self.0.is_empty()
     }
 
-    fn take(&mut self, n: usize) -> BrewResult<&'a [u8]> {
+    pub(super) fn take(&mut self, n: usize) -> BrewResult<&'a [u8]> {
         let (value, rest) = self
             .0
             .split_at_checked(n)
@@ -172,19 +190,37 @@ impl<'a> Decoder<'a> {
         Ok(u32::from_le_bytes(self.array()?))
     }
 
-    fn length(&mut self) -> BrewResult<usize> {
-        let mut n = 0u32;
-        for shift in (0..32).step_by(7) {
+    pub(super) fn frame(&mut self) -> BrewResult<Self> {
+        let len = self.u32()? as usize;
+        Ok(Self(self.take(len)?))
+    }
+
+    pub(super) fn remaining(&self) -> &'a [u8] {
+        self.0
+    }
+
+    pub(super) fn varint(&mut self) -> BrewResult<u64> {
+        let mut n = 0u64;
+        for shift in (0..64).step_by(7) {
             let b = self.byte()?;
-            if (shift == 28 && b > 15) || (shift != 0 && b == 0) {
+            if (shift == 63 && b > 1) || (shift != 0 && b == 0) {
                 return Err(BrewError::corruption("invalid metadata varint"));
             }
-            n |= u32::from(b & 127) << shift;
+            n |= u64::from(b & 127) << shift;
             if b < 128 {
-                return Ok(n as usize);
+                return Ok(n);
             }
         }
-        unreachable!("fifth byte is bounded to four bits")
+        unreachable!("tenth byte is bounded to one bit")
+    }
+
+    pub(super) fn var_u32(&mut self) -> BrewResult<u32> {
+        u32::try_from(self.varint()?)
+            .map_err(|_| BrewError::corruption("metadata varint exceeds u32"))
+    }
+
+    fn length(&mut self) -> BrewResult<usize> {
+        Ok(self.var_u32()? as usize)
     }
 
     pub(super) fn string(&mut self) -> BrewResult<String> {
@@ -242,6 +278,29 @@ mod tests {
         oversized.length(MAX_ITEMS + 1);
         oversized.bytes(&vec![0; MAX_ITEMS + 1]);
         assert!(Decoder(&oversized.0).count(1).is_err());
+    }
+
+    #[test]
+    fn canonical_u64_varints() {
+        for n in [
+            0,
+            127,
+            128,
+            u64::from(u32::MAX) + 1,
+            i64::MAX as u64,
+            u64::MAX,
+        ] {
+            let mut w = Encoder(Vec::new());
+            w.varint(n);
+            let mut r = Decoder(&w.0);
+            assert_eq!(r.varint().unwrap(), n);
+            assert!(r.empty());
+        }
+        for last in [0, 2, 128, 255] {
+            let mut invalid = [0xff; 10];
+            invalid[9] = last;
+            assert!(Decoder(&invalid).varint().is_err());
+        }
     }
 
     #[test]

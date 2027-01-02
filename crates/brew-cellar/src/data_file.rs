@@ -99,8 +99,7 @@ pub struct DataFile {
 }
 
 impl DataFile {
-    /// Resolve the exact definitions used at write time, even after evolution.
-    pub fn validate(&self, metadata: &TableMetadata) -> BrewResult<()> {
+    pub(crate) fn validate_bounds(&self) -> BrewResult<()> {
         // Row locators address the last row by a zero-based u32 index.
         if self.row_count == 0 || self.row_count > u64::from(u32::MAX) + 1 || self.byte_size == 0 {
             return Err(BrewError::invalid_input(
@@ -110,6 +109,12 @@ impl DataFile {
         if !self.min_seq.is_valid_row_seq() || self.min_seq > self.max_seq {
             return Err(BrewError::invalid_input("invalid file sequence range"));
         }
+        Ok(())
+    }
+
+    /// Resolve the exact definitions used at write time, even after evolution.
+    pub fn validate(&self, metadata: &TableMetadata) -> BrewResult<()> {
+        self.validate_bounds()?;
         let schema = metadata
             .schema(self.schema_id)
             .ok_or_else(|| BrewError::invalid_input("unknown file schema"))?;
