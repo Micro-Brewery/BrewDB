@@ -104,8 +104,10 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 
 - 根使用 Cellar v1 封装（类型 3），记录表 ID、叶容量和叶数。每项包含文件字节数、整叶 CRC32C、首尾分区键（规则版本和可空标签字节，含两端）及删除掩码。无删除时掩码字数为零。否则，小端序第 `i / 64` 个字的第 `i % 64` 位屏蔽过滤前的物理行 `i`。全部屏蔽的叶移出目录。可选的内联尾部复用无标志位的 AddFiles 文件列表编码，条目数小于叶容量。
 - 每个[清单叶](../../../crates/brew-cellar/src/encoding/manifest_leaf.rs)按物理文件一行排列。十列均非空，依次为 `file_seq`、`generation_id`、`row_count`、`byte_size`（UInt64），`min_seq`、`max_seq`（Int64），`schema_id`、`partition_spec_id`、`sort_order_id`（UInt32）和 `partition`（元素可空的 Binary 列表）。空列表、NULL 标签和空字节标签分别保留。根和每个叶各限 16 MiB，每个对象另有 16 MiB 的分区展开预算。叶容量和叶数各限 65,536。
-- `read_file` 接受叶序号和原始行号。`files_for_partition` 跳过范围不相交的叶，在候选叶和内联尾部精确匹配标签。两者均校验所选叶的完整校验和。`VortexReader::segment_range` 将列表读取限制在单个物理段内，复制标签前先检查展开预算。完整恢复还会验证排序、目录边界及文件号唯一性，包含被屏蔽的行。
-- [快照测试](../../../crates/brew-cellar/tests/data_file.rs)验证只改变掩码时复用叶字节和校验和。文件条目与编码缓存同时驻留会占用额外内存。重聚簇按存活条目重新构建叶。详见 [AddFiles 性能对比](../../perf/8-manifest.md)。
+- [封存后的叶](../../../crates/brew-cellar/src/manifest_leaf.rs)持有不可变的 `brew-vector` 列批次。封存时将已排序的条目转成列，批内相同的数值字段使用常量向量。首次编码缓存 Vortex 字节和 CRC32C。恢复后的叶同时保留原始字节和解码后的列。不同根通过 `Arc<ManifestLeaf>` 共享两者。更新掩码时只复制受影响的掩码，保留原始物理行号。
+- `ManifestRoot::decode` 校验全部叶后才返回可用的根。校验覆盖校验和、Schema、行数、文件取值范围、布局定义、分区约束、排序及目录边界，包含已屏蔽的行。连续条目的 Schema、分区规则和排序规则相同时可复用布局检查结果。文件号在全部叶和内联尾部之间必须唯一。`VortexReader::segment_range` 将分区读取限制在单个 List 段内，以控制展开开销。
+- 直接读取编码结果时，`read_file` 接受叶序号和原始行号。`files_for_partition` 跳过范围不相交的叶，在候选叶和内联尾部精确匹配标签。两者都验证所选叶的完整校验和，仅检查本次访问的范围。全局校验由完整恢复负责。
+- [快照测试](../../../crates/brew-cellar/tests/data_file.rs)覆盖跨批次掩码位置、历史 Schema 和叶共享。[性能对比](../../perf/8-manifest.md)分别测量构建列、编码、恢复和物化独立文件描述的成本。
 
 **M2.4 · 数据文件**。以下对齐、统计与编码策略面向大型数据文件。小型内存文件无需为每列填充至 4 KiB。
 
@@ -218,7 +220,8 @@ M2.1b-1 落地 [文件标识与号段](../../../crates/brew-cellar/src/data_file
 - **恢复**。托管表使用 Ledger 条件事务，独立表使用带写者租约校验的 Head CAS。号段预留独立于数据事务，不能随事务回滚、恢复旧 Snapshot 或切换代际回退。重启或接管时丢弃余号并重新申请，旧写者丧失发布权。编号允许空洞、乱序提交，永不复用。耗尽即报错。
 - **路径**。`FileSeq::relative_path()` 按 `format!("data/{:04x}/{:016x}.vortex", id >> 16, id)` 从表根定位文件。分片宽度至少四位。文件号与行可见性 `seq`、提交号 `commit` 独立，无需持久化 FileDirectory。
 - **清单**。`ManifestRoot` 借鉴 AMT 的两层结构。根可直接内联文件，也可引用按分区规则版本、分区值、文件号聚簇的不可变叶。各版本共享未变叶。根中的失效位图按原叶内位置屏蔽文件条目，行级 DV 仍按数据行或键生效。重聚簇只收集存活条目并重新确定位置，保留文件号、数据路径与主键 SST，旧根仍按原位图读取。
-- **当前接口**。`with_changes` 合并增删，`recluster` 重新聚簇。`files_for_partition` 按规则版本和分区编码做等值筛选，不对编码字节假设 SQL 顺序。根仅掌握当前文件集合，历史编号永不复用由分配协议保证。
+- **读取快照**。`ManifestRoot::files()` 和 `files_for_partition()` 逐项返回存活条目的借用视图 `DataFileRef`。数值方法只读所需字段，`partition()` 借用可空的字节切片。需要在快照生命周期外保留 `DataFile` 时调用 `to_owned()`。分区查询按规则版本和标签字节在有序批次内二分，另行检查内联尾部。该字节顺序不代表 SQL 顺序。
+- **变更**。`with_changes` 合并增删。显式调用 `recluster` 按存活条目重建叶，重新分组超出叶预算时可返回错误，原快照保持有效。历史文件号不复用由号段分配协议保证。
 
 <a id="table-state"></a>
 ### 3.1 单表提交与确定性回放

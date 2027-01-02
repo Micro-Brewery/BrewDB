@@ -1,6 +1,6 @@
 //! A leaf is a complete Vortex file. Physical row numbers include files
 //! hidden by a particular root, so root masks never affect this codec.
-use std::{num::NonZeroU64, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use brew_common::{BrewError, BrewResult, Field, LogicalType as Ty, Schema};
 use brew_vector::{
@@ -11,7 +11,7 @@ use brew_vortex::{VortexReader, VortexWriter};
 
 use super::binary::{MAX_BYTES, MAX_ITEMS};
 use super::commit::COMPONENT_COST;
-use crate::{DataFile, FileSeq, GenerationId, SequenceNumber};
+use crate::{DataFileRef, manifest_leaf::ManifestLeaf};
 
 fn schema() -> Schema {
     Schema::new(vec![
@@ -36,15 +36,14 @@ fn charge(remaining: &mut usize, bytes: usize) -> BrewResult<()> {
     Ok(())
 }
 
-fn batch(files: &[Arc<DataFile>], budget: &mut usize) -> BrewResult<Chunk> {
+fn batch(files: &[DataFileRef<'_>], budget: &mut usize) -> BrewResult<Chunk> {
     let mut offsets = vec![0];
     let mut arena = Vec::new();
     let mut views = Vec::new();
     let mut valid = Vec::new();
     for file in files {
-        file.validate_bounds()?;
-        for tag in &file.partition {
-            let bytes = tag.as_deref().unwrap_or_default();
+        for tag in file.partition() {
+            let bytes = tag.unwrap_or_default();
             charge(budget, bytes.len())?;
             views.push(StringView::from_bytes_with_arena(bytes, &mut arena)?);
             valid.push(tag.is_some());
@@ -82,44 +81,64 @@ fn batch(files: &[Arc<DataFile>], budget: &mut usize) -> BrewResult<Chunk> {
     Chunk::new(
         files.len(),
         vec![
-            column!(UInt64, |f| f.file_seq.0.get()),
-            column!(UInt64, |f| f.generation_id.0.get()),
-            column!(UInt64, |f| f.row_count),
-            column!(UInt64, |f| f.byte_size),
-            column!(Int64, |f| f.min_seq.get()),
-            column!(Int64, |f| f.max_seq.get()),
-            column!(UInt32, |f| f.schema_id),
-            column!(UInt32, |f| f.partition_spec_id),
-            column!(UInt32, |f| f.sort_order_id),
+            column!(UInt64, |f| f.file_seq().0.get()),
+            column!(UInt64, |f| f.generation_id().0.get()),
+            column!(UInt64, |f| f.row_count()),
+            column!(UInt64, |f| f.byte_size()),
+            column!(Int64, |f| f.min_seq().get()),
+            column!(Int64, |f| f.max_seq().get()),
+            column!(UInt32, |f| f.schema_id()),
+            column!(UInt32, |f| f.partition_spec_id()),
+            column!(UInt32, |f| f.sort_order_id()),
             partition,
         ],
     )
 }
 
-pub(super) fn encode(mut files: &[Arc<DataFile>]) -> BrewResult<Vec<u8>> {
-    if files.is_empty() || files.len() > MAX_ITEMS {
-        return Err(BrewError::invalid_input("invalid manifest leaf size"));
-    }
-    let mut writer = VortexWriter::new(schema())?;
-    let mut budget = MAX_BYTES;
-    while !files.is_empty() {
-        // List children have a separate segment size limit.
-        let mut tags = 0;
-        let mut rows = 0;
-        for file in files.iter().take(VECTOR_SIZE) {
-            if file.partition.len() > MAX_VECTOR_CHUNK_SIZE - tags {
-                break;
+impl ManifestLeaf {
+    pub(crate) fn seal(mut files: &[DataFileRef<'_>]) -> BrewResult<Self> {
+        if files.is_empty() || files.len() > MAX_ITEMS {
+            return Err(BrewError::invalid_input("invalid manifest leaf size"));
+        }
+        let mut chunks = Vec::new();
+        let mut min = files[0].file_seq();
+        let mut max = min;
+        for f in files {
+            min = min.min(f.file_seq());
+            max = max.max(f.file_seq());
+        }
+        let mut budget = MAX_BYTES;
+        while !files.is_empty() {
+            // List children have a separate segment size limit.
+            let mut tags = 0;
+            let mut rows = 0;
+            for file in files.iter().take(VECTOR_SIZE) {
+                if file.partition().len() > MAX_VECTOR_CHUNK_SIZE - tags {
+                    break;
+                }
+                tags += file.partition().len();
+                rows += 1;
             }
-            tags += file.partition.len();
-            rows += 1;
+            if rows == 0 {
+                return Err(BrewError::invalid_input(
+                    "too many partition tags in one file",
+                ));
+            }
+            chunks.push(batch(&files[..rows], &mut budget)?);
+            files = &files[rows..];
         }
-        if rows == 0 {
-            return Err(BrewError::invalid_input(
-                "too many partition tags in one file",
-            ));
-        }
-        writer.write(&batch(&files[..rows], &mut budget)?)?;
-        files = &files[rows..];
+        Ok(Self {
+            chunks,
+            min,
+            max,
+            encoded: Default::default(),
+        })
+    }
+}
+pub(super) fn encode(leaf: &ManifestLeaf) -> BrewResult<Vec<u8>> {
+    let mut writer = VortexWriter::new(schema())?;
+    for chunk in &leaf.chunks {
+        writer.write(chunk)?;
     }
     let bytes = writer.finish()?;
     if bytes.len() > MAX_BYTES {
@@ -132,59 +151,46 @@ fn invalid() -> BrewError {
     BrewError::corruption("invalid manifest leaf")
 }
 
-fn read_batch(chunk: &Chunk, files: &mut Vec<DataFile>, budget: &mut usize) -> BrewResult<()> {
+// Check the representations once so borrowed rows need no fallible casts.
+fn check_batch(chunk: &Chunk, budget: &mut usize) -> BrewResult<()> {
     let cols = chunk.columns();
+    for (i, col) in cols[..9].iter().enumerate() {
+        let valid = match (i, col.form()) {
+            (0..=3, Form::Flat(Data::UInt64(v))) => i >= 2 || !v.as_slice().contains(&0),
+            (0..=3, Form::Constant(ScalarValue::UInt64(v))) => i >= 2 || *v != 0,
+            (4..=5, Form::Flat(Data::Int64(_)) | Form::Constant(ScalarValue::Int64(_)))
+            | (6..=8, Form::Flat(Data::UInt32(_)) | Form::Constant(ScalarValue::UInt32(_))) => true,
+            _ => false,
+        };
+        if !valid || col.null_count() != 0 {
+            return Err(invalid());
+        }
+    }
     let Form::List {
-        offsets: Some(offsets),
+        offsets: Some(o),
         child,
         ..
     } = cols[9].form()
     else {
         return Err(invalid());
     };
-    for row in 0..chunk.row_count() {
-        // After slicing a list, offsets can still address the original child.
-        let start = offsets.get(row).ok_or_else(invalid)?;
-        let end = offsets.get(row + 1).ok_or_else(invalid)?;
-        let mut partition = Vec::with_capacity(end - start);
-        for i in start..end {
-            let value = if child.is_valid(i).ok_or_else(invalid)? {
-                Some(match child.form() {
-                    Form::StringView { views, arena } => {
-                        views.as_slice()[i].as_bytes(arena.as_slice())?
-                    }
-                    Form::Constant(ScalarValue::Binary(bytes)) => bytes.as_slice(),
-                    _ => return Err(invalid()),
-                })
-            } else {
-                None
-            };
-            charge(budget, value.map_or(0, <[u8]>::len))?;
-            partition.push(value.map(<[u8]>::to_vec));
-        }
-        macro_rules! value {
-            ($idx:literal, $ty:ident) => {
-                match cols[$idx].form() {
-                    Form::Flat(Data::$ty(values)) => values.as_slice()[row],
-                    Form::Constant(ScalarValue::$ty(v)) => *v,
-                    _ => return Err(invalid()),
+    if cols[9].null_count() != 0 {
+        return Err(invalid());
+    }
+    // A slice may still refer to the original child. Charge only its visible range.
+    for i in o.get(0).ok_or_else(invalid)?..o.get(chunk.row_count()).ok_or_else(invalid)? {
+        let len = if child.is_valid(i).ok_or_else(invalid)? {
+            match child.form() {
+                Form::StringView { views, arena } => {
+                    views.as_slice()[i].as_bytes(arena.as_slice())?.len()
                 }
-            };
-        }
-        let file = DataFile {
-            file_seq: FileSeq(NonZeroU64::new(value!(0, UInt64)).ok_or_else(invalid)?),
-            generation_id: GenerationId(NonZeroU64::new(value!(1, UInt64)).ok_or_else(invalid)?),
-            row_count: value!(2, UInt64),
-            byte_size: value!(3, UInt64),
-            min_seq: SequenceNumber::new(value!(4, Int64)),
-            max_seq: SequenceNumber::new(value!(5, Int64)),
-            schema_id: value!(6, UInt32),
-            partition_spec_id: value!(7, UInt32),
-            sort_order_id: value!(8, UInt32),
-            partition,
+                Form::Constant(ScalarValue::Binary(v)) => v.len(),
+                _ => return Err(invalid()),
+            }
+        } else {
+            0
         };
-        file.validate_bounds().map_err(|_| invalid())?;
-        files.push(file);
+        charge(budget, len)?;
     }
     Ok(())
 }
@@ -193,10 +199,10 @@ pub(super) fn decode(
     bytes: Arc<[u8]>,
     expected_rows: usize,
     range: Range<usize>,
-) -> BrewResult<Vec<DataFile>> {
+) -> BrewResult<ManifestLeaf> {
     if bytes.len() > MAX_BYTES
         || !(1..=MAX_ITEMS).contains(&expected_rows)
-        || range.start > range.end
+        || range.start >= range.end
         || range.end > expected_rows
     {
         return Err(invalid());
@@ -205,7 +211,7 @@ pub(super) fn decode(
     if reader.schema() != &schema() || reader.row_count() != expected_rows as u64 {
         return Err(invalid());
     }
-    let mut files = Vec::with_capacity(range.len());
+    let mut chunks = Vec::new();
     let mut budget = MAX_BYTES;
     let mut start = range.start;
     while start < range.end {
@@ -214,16 +220,34 @@ pub(super) fn decode(
         let segment = reader.segment_range(9, start as u64)?;
         let end = range.end.min(segment.end as usize);
         let chunk = reader.read(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], start as u64..end as u64)?;
-        read_batch(&chunk, &mut files, &mut budget)?;
+        check_batch(&chunk, &mut budget)?;
+        chunks.push(chunk);
         start = end;
     }
-    Ok(files)
+    let mut ids = chunks
+        .iter()
+        .flat_map(|c| (0..c.row_count()).map(move |i| DataFileRef::row(c, i).file_seq()));
+    let first = ids.next().ok_or_else(invalid)?;
+    let (min, max) = ids.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    Ok(ManifestLeaf {
+        chunks,
+        min,
+        max,
+        encoded: Default::default(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::tests::file;
+    use crate::{DataFile, SequenceNumber, manifest::tests::file};
+    fn roundtrip_input(files: &[Arc<DataFile>]) -> BrewResult<Vec<u8>> {
+        let refs = files
+            .iter()
+            .map(|f| DataFileRef::inline(f))
+            .collect::<Vec<_>>();
+        encode(&ManifestLeaf::seal(&refs)?)
+    }
 
     #[test]
     fn sliced_partition_offsets_and_physical_batch_boundaries() -> BrewResult<()> {
@@ -235,7 +259,7 @@ mod tests {
                 Arc::new(f)
             })
             .collect::<Vec<_>>();
-        let bytes: Arc<[u8]> = encode(&files)?.into();
+        let bytes: Arc<[u8]> = roundtrip_input(&files)?.into();
         let reader = VortexReader::open(bytes.clone())?;
         assert_eq!(reader.schema(), &schema());
         let projected = reader.read(&[1, 4, 5, 6], 0..2)?;
@@ -257,7 +281,11 @@ mod tests {
         ));
         let range = VECTOR_SIZE - 2..VECTOR_SIZE + 1;
         let read = decode(bytes.clone(), files.len(), range.clone())?;
-        assert!(read.iter().eq(files[range].iter().map(Arc::as_ref)));
+        assert!(
+            read.rows()
+                .map(|f| f.to_owned())
+                .eq(files[range].iter().map(|f| (**f).clone()))
+        );
         assert!(decode(bytes.clone(), files.len() + 1, 0..1).is_err());
         assert!(decode(bytes, files.len(), 0..files.len() + 1).is_err());
         Ok(())
@@ -267,18 +295,22 @@ mod tests {
     fn split_on_child_limit_and_preserve_empty_partition() -> BrewResult<()> {
         let mut first = file(1);
         first.partition.clear();
-        let empty = encode(&[Arc::new(first.clone())])?;
-        assert_eq!(decode(empty.into(), 1, 0..1)?, [first.clone()]);
+        let empty = roundtrip_input(&[Arc::new(first.clone())])?;
+        assert_eq!(decode(empty.into(), 1, 0..1)?.first().to_owned(), first);
         let mut second = file(2);
         second.partition = vec![None; MAX_VECTOR_CHUNK_SIZE];
         let files = [Arc::new(first), Arc::new(second), Arc::new(file(3))];
-        let bytes: Arc<[u8]> = encode(&files)?.into();
+        let bytes: Arc<[u8]> = roundtrip_input(&files)?.into();
         assert_eq!(
             VortexReader::open(bytes.clone())?.segment_range(9, 0)?,
             0..2
         );
         let read = decode(bytes, 3, 0..3)?;
-        assert!(read.iter().eq(files.iter().map(Arc::as_ref)));
+        assert!(
+            read.rows()
+                .map(|f| f.to_owned())
+                .eq(files.iter().map(|f| (**f).clone()))
+        );
         Ok(())
     }
 
@@ -288,7 +320,7 @@ mod tests {
         fields.swap(0, 1);
         let mut wrong = VortexWriter::new(Schema::new(fields))?;
         let mut budget = MAX_BYTES;
-        let chunk = batch(&[Arc::new(file(1))], &mut budget)?;
+        let chunk = batch(&[DataFileRef::inline(&file(1))], &mut budget)?;
         wrong.write(&chunk)?;
         assert!(decode(wrong.finish()?.into(), 1, 0..1).is_err());
 

@@ -98,18 +98,27 @@ pub struct DataFile {
     pub partition: Vec<Option<Vec<u8>>>,
 }
 
+pub(crate) fn validate_bounds(
+    row_count: u64,
+    byte_size: u64,
+    min_seq: SequenceNumber,
+    max_seq: SequenceNumber,
+) -> BrewResult<()> {
+    // Row locators address the last row by a zero-based u32 index.
+    if row_count == 0 || row_count > u64::from(u32::MAX) + 1 || byte_size == 0 {
+        return Err(BrewError::invalid_input(
+            "invalid file row count or byte size",
+        ));
+    }
+    if !min_seq.is_valid_row_seq() || min_seq > max_seq {
+        return Err(BrewError::invalid_input("invalid file sequence range"));
+    }
+    Ok(())
+}
+
 impl DataFile {
     pub(crate) fn validate_bounds(&self) -> BrewResult<()> {
-        // Row locators address the last row by a zero-based u32 index.
-        if self.row_count == 0 || self.row_count > u64::from(u32::MAX) + 1 || self.byte_size == 0 {
-            return Err(BrewError::invalid_input(
-                "invalid file row count or byte size",
-            ));
-        }
-        if !self.min_seq.is_valid_row_seq() || self.min_seq > self.max_seq {
-            return Err(BrewError::invalid_input("invalid file sequence range"));
-        }
-        Ok(())
+        validate_bounds(self.row_count, self.byte_size, self.min_seq, self.max_seq)
     }
 
     /// Resolve the exact definitions used at write time, even after evolution.

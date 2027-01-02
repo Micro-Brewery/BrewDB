@@ -250,7 +250,10 @@ impl Encoder {
         }
     }
 
-    pub(super) fn partition(&mut self, values: &Partition) -> BrewResult<()> {
+    pub(super) fn partition<'a>(
+        &mut self,
+        values: impl ExactSizeIterator<Item = Option<&'a [u8]>>,
+    ) -> BrewResult<()> {
         self.count(values.len())?;
         for tag in values {
             if let Some(bytes) = tag {
@@ -273,7 +276,7 @@ impl Encoder {
             self.layout(layout(files[0].borrow()));
         }
         if bits & SHARED_PARTITION != 0 {
-            self.partition(&files[0].borrow().partition)?;
+            self.partition(files[0].borrow().partition.iter().map(Option::as_deref))?;
         }
         let mut base = 0;
         for f in files {
@@ -290,7 +293,7 @@ impl Encoder {
                 self.layout(layout(f));
             }
             if bits & SHARED_PARTITION == 0 {
-                self.partition(&f.partition)?;
+                self.partition(f.partition.iter().map(Option::as_deref))?;
             }
         }
         Ok(())

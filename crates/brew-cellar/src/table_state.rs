@@ -147,10 +147,10 @@ impl TableState {
                 Arc::new(
                     self.manifest
                         .apply_changes(&next.metadata, added, &removed, |file| {
-                            if let Some(&group) = groups.get(&file.file_seq) {
+                            if let Some(&group) = groups.get(&file.file_seq()) {
                                 let (low, high) = &mut inputs[group];
-                                *low = (*low).min(file.min_seq);
-                                *high = (*high).max(file.max_seq);
+                                *low = (*low).min(file.min_seq());
+                                *high = (*high).max(file.max_seq());
                             }
                         })?,
                 );
@@ -176,11 +176,11 @@ impl TableState {
     }
 
     /// Explicitly repack the live manifest without changing the logical version.
-    pub fn recluster(&self) -> Self {
-        Self {
-            manifest: Arc::new(self.manifest.recluster()),
+    pub fn recluster(&self) -> BrewResult<Self> {
+        Ok(Self {
+            manifest: Arc::new(self.manifest.recluster()?),
             ..self.clone()
-        }
+        })
     }
 }
 

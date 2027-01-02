@@ -2,30 +2,32 @@
 //! Boundary keys and masks always describe those rows, even after deletes.
 use super::binary::{Decoder, Encoder, MAX_BYTES, MAX_ITEMS, crc32c};
 use super::{commit::COMPONENT_COST, manifest_leaf};
-use crate::manifest::{EncodedLeaf, Leaf, Partition, partition};
+use crate::DataFileRef;
+use crate::manifest::{Leaf, Partition, partition};
+use crate::manifest_leaf::{EncodedLeaf, ManifestLeaf};
 use crate::{DataFile, EncodedManifest, ManifestRoot, TableId, TableMetadata};
 use brew_common::{BrewError, BrewResult};
-use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, sync::Arc};
 
 const ROOT: u8 = 3;
 
-fn charge(tags: &[Option<Vec<u8>>], budget: &mut usize) -> BrewResult<()> {
+fn charge<'a>(tags: impl Iterator<Item = Option<&'a [u8]>>, budget: &mut usize) -> BrewResult<()> {
     for tag in tags {
         *budget = budget
             .checked_sub(COMPONENT_COST)
-            .and_then(|n| n.checked_sub(tag.as_ref().map_or(0, Vec::len)))
+            .and_then(|n| n.checked_sub(tag.map_or(0, <[u8]>::len)))
             .ok_or_else(|| BrewError::invalid_input("expanded partitions exceed limit"))?;
     }
     Ok(())
 }
 
-impl Leaf {
+impl ManifestLeaf {
     fn image(&self) -> BrewResult<&EncodedLeaf> {
         if let Some(cached) = self.encoded.get() {
             return Ok(cached);
         }
 
-        let bytes = manifest_leaf::encode(&self.files)?;
+        let bytes = manifest_leaf::encode(self)?;
         Ok(self.encoded.get_or_init(|| EncodedLeaf {
             checksum: crc32c(&[], &bytes),
             bytes: bytes.into(),
@@ -46,14 +48,14 @@ impl ManifestRoot {
         let mut leaves = Vec::with_capacity(self.leaves.len());
         let mut budget = MAX_BYTES;
         for leaf in &self.leaves {
-            let image = leaf.image()?;
+            let image = leaf.data.image()?;
             w.varint(image.bytes.len() as u64);
             w.u32(image.checksum);
             leaves.push(image.bytes.clone());
-            for file in [&leaf.files[0], &leaf.files[leaf.files.len() - 1]] {
-                charge(&file.partition, &mut budget)?;
-                w.varint(file.partition_spec_id.into());
-                w.partition(&file.partition)?;
+            for row in [leaf.data.first(), leaf.data.last()] {
+                charge(row.partition(), &mut budget)?;
+                w.varint(row.partition_spec_id().into());
+                w.partition(row.partition())?;
             }
             w.count(leaf.removed.len())?;
             for word in leaf.removed.iter() {
@@ -64,7 +66,7 @@ impl ManifestRoot {
         // unflagged AddFiles representation without a commit envelope.
         if !self.inline.is_empty() {
             for file in &self.inline {
-                charge(&file.partition, &mut budget)?;
+                charge(file.partition.iter().map(Option::as_deref), &mut budget)?;
             }
             w.files(&self.inline, 0)?;
         }
@@ -78,30 +80,19 @@ impl ManifestRoot {
     pub fn decode(metadata: &TableMetadata, root: &[u8], leaves: &[Arc<[u8]>]) -> BrewResult<Self> {
         let directory = Directory::open(metadata, root, leaves.len())?;
         let mut result = Self::new(metadata.table_id(), directory.capacity);
-        let mut ids = BTreeSet::new();
+        let mut ids = Vec::new();
         for (entry, bytes) in directory.entries.into_iter().zip(leaves) {
-            let files = entry
-                .read(metadata, bytes, directory.capacity.get())?
-                .into_iter()
-                .map(Arc::new)
-                .collect::<Vec<_>>();
-            if !files.iter().all(|f| ids.insert(f.file_seq)) {
-                return Err(BrewError::corruption("duplicate manifest file"));
-            }
-            let mut leaf = Leaf::new(&files);
-            leaf.encoded.get_or_init(|| EncodedLeaf {
-                bytes: bytes.clone(),
-                checksum: entry.checksum,
-            });
-            leaf.live -= entry.removed_count();
-            leaf.removed = Arc::new(entry.removed);
+            let leaf = entry.read(metadata, bytes, directory.capacity.get())?;
+            ids.extend(leaf.data.rows().map(|f| f.file_seq()));
             result.leaves.push(leaf);
         }
         for file in directory.inline {
-            if !ids.insert(file.file_seq) {
-                return Err(BrewError::corruption("duplicate manifest file"));
-            }
+            ids.push(file.file_seq);
             result.inline.push(Arc::new(file));
+        }
+        ids.sort_unstable();
+        if ids.windows(2).any(|v| v[0] == v[1]) {
+            return Err(BrewError::corruption("duplicate manifest file"));
         }
         Ok(result)
     }
@@ -149,28 +140,75 @@ impl Entry {
         Ok(())
     }
 
-    fn read(
-        &self,
-        metadata: &TableMetadata,
-        bytes: &Arc<[u8]>,
-        rows: usize,
-    ) -> BrewResult<Vec<DataFile>> {
+    fn read(self, metadata: &TableMetadata, bytes: &Arc<[u8]>, rows: usize) -> BrewResult<Leaf> {
         self.verify(bytes)?;
-        let files = manifest_leaf::decode(bytes.clone(), rows, 0..rows)?;
-        if partition(&files[0]) != (self.first.0, &self.first.1)
-            || partition(&files[rows - 1]) != (self.last.0, &self.last.1)
-            || files
-                .windows(2)
-                .any(|p| (partition(&p[0]), p[0].file_seq) >= (partition(&p[1]), p[1].file_seq))
+        let data = manifest_leaf::decode(bytes.clone(), rows, 0..rows)?;
+        if !data.first().compare((self.first.0, &self.first.1)).is_eq()
+            || !data.last().compare((self.last.0, &self.last.1)).is_eq()
         {
-            return Err(BrewError::corruption(
-                "manifest leaf order or bounds mismatch",
-            ));
+            return Err(BrewError::corruption("manifest leaf bounds mismatch"));
         }
-        for f in &files {
-            validate(f, metadata)?;
+        let mut previous = None;
+        let mut nullable = Vec::new();
+        let mut layout = None;
+        for file in data.rows() {
+            if previous.is_some_and(|p: DataFileRef| !p.cmp_file(&file).is_lt()) {
+                return Err(BrewError::corruption("manifest leaf order mismatch"));
+            }
+            previous = Some(file);
+            let key = (
+                file.schema_id(),
+                file.partition_spec_id(),
+                file.sort_order_id(),
+            );
+            if layout != Some(key) {
+                let invalid = || BrewError::corruption("unknown manifest layout");
+                let schema = metadata.schema(key.0).ok_or_else(invalid)?;
+                let spec = metadata.partition_spec(key.1).ok_or_else(invalid)?;
+                spec.validate(schema)
+                    .map_err(|e| invalid().with_source(e))?;
+                metadata
+                    .sort_order(key.2)
+                    .ok_or_else(invalid)?
+                    .validate(schema)
+                    .map_err(|e| invalid().with_source(e))?;
+                nullable.clear();
+                for field in &spec.fields {
+                    nullable.push(
+                        schema
+                            .column(field.source_id)
+                            .ok_or_else(invalid)?
+                            .field
+                            .nullable,
+                    );
+                }
+                layout = Some(key);
+            }
+            crate::data_file::validate_bounds(
+                file.row_count(),
+                file.byte_size(),
+                file.min_seq(),
+                file.max_seq(),
+            )
+            .map_err(|e| BrewError::corruption("invalid manifest file").with_source(e))?;
+            if file.partition().len() != nullable.len()
+                || file
+                    .partition()
+                    .zip(&nullable)
+                    .any(|(v, &ok)| !ok && v.is_none())
+            {
+                return Err(BrewError::corruption("invalid manifest file"));
+            }
         }
-        Ok(files)
+        data.encoded.get_or_init(|| EncodedLeaf {
+            bytes: bytes.clone(),
+            checksum: self.checksum,
+        });
+        Ok(Leaf {
+            data: Arc::new(data),
+            live: rows - self.removed_count(),
+            removed: Arc::new(self.removed),
+        })
     }
 }
 
@@ -265,8 +303,9 @@ impl EncodedManifest {
         if entry.masked(row) {
             return Ok(None);
         }
-        let mut files = manifest_leaf::decode(bytes.clone(), rows, row..row + 1)?;
-        let file = files.pop().expect("one physical row");
+        let file = manifest_leaf::decode(bytes.clone(), rows, row..row + 1)?
+            .first()
+            .to_owned();
         validate(&file, metadata)?;
         if !entry.contains(partition(&file)) {
             return Err(BrewError::corruption(
@@ -286,17 +325,10 @@ impl EncodedManifest {
         let dir = Directory::open(metadata, &self.root, self.leaves.len())?;
         let key = (spec_id, tags);
         let mut files = Vec::new();
-        for (entry, bytes) in dir.entries.iter().zip(&self.leaves) {
+        for (entry, bytes) in dir.entries.into_iter().zip(&self.leaves) {
             if entry.contains(key) {
-                for (row, file) in entry
-                    .read(metadata, bytes, dir.capacity.get())?
-                    .into_iter()
-                    .enumerate()
-                {
-                    if !entry.masked(row) && partition(&file) == key {
-                        files.push(file);
-                    }
-                }
+                let leaf = entry.read(metadata, bytes, dir.capacity.get())?;
+                files.extend(leaf.entries(Some(key)).map(|f| f.to_owned()));
             }
         }
         files.extend(dir.inline.into_iter().filter(|file| partition(file) == key));
@@ -372,12 +404,15 @@ mod tests {
         for case in 0..3 {
             let mut root = empty.with_changes(&metadata, (1..=3).map(file).collect(), &[])?;
             let leaf = &mut root.leaves[0];
-            let files = Arc::make_mut(&mut leaf.files);
+            let mut files = (1..=3).map(file).collect::<Vec<_>>();
             match case {
                 0 => files.swap(0, 1),
-                1 => Arc::make_mut(&mut files[1]).schema_id = 42,
-                _ => Arc::make_mut(&mut files[2]).partition_spec_id = 2,
+                1 => files[1].schema_id = 42,
+                _ => files[2].partition_spec_id = 2,
             }
+            leaf.data = Arc::new(ManifestLeaf::seal(
+                &files.iter().map(DataFileRef::inline).collect::<Vec<_>>(),
+            )?);
             let mut broken = root.encode()?;
             if case == 2 {
                 // Last key ends with spec=2, one NULL tag, zero mask words.

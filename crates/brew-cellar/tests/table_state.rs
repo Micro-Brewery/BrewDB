@@ -81,12 +81,9 @@ fn assert_state(state: &TableState, number: u64, seq: i64, files: &[DataFile]) {
     assert_eq!(state.seq_high_water(), SequenceNumber::new(seq));
     assert_eq!(state.generation_id(), GENERATION);
     assert_eq!(state.manifest().len(), files.len());
-    let mut actual: Vec<_> = state.manifest().files().collect();
+    let mut actual: Vec<_> = state.manifest().files().map(|f| f.to_owned()).collect();
     actual.sort_unstable_by_key(|f| f.file_seq);
-    assert!(
-        actual.into_iter().eq(files),
-        "wrong file set at commit {number}"
-    );
+    assert_eq!(actual, files, "wrong file set at commit {number}");
 }
 
 #[test]
@@ -306,7 +303,7 @@ fn full_replay_matches_checkpoints_and_a_flat_model_for_100k_commits() {
             saved = state.checkpoint();
             assert!(std::ptr::eq(saved.manifest(), state.manifest()));
             if n % 2 == 1 {
-                saved = saved.recluster();
+                saved = saved.recluster().unwrap();
             }
             saved_files = model.clone();
             saved_seq = seq;

@@ -7,6 +7,8 @@ mod commit;
 mod data_file;
 mod encoding;
 mod manifest;
+mod manifest_leaf;
+pub use manifest_leaf::DataFileRef;
 mod snapshot;
 mod table;
 mod table_metadata;
