@@ -26,6 +26,8 @@ todo = "warn"
 unimplemented = "warn"
 
 [workspace.dependencies]
+flatbuffers = "=25.12.19"
+prost = "0.14"
 # Layer 0
 brew-common = { path = "crates/brew-common", version = "0.1.0" }
 brew-vector = { path = "crates/brew-vector", version = "0.1.0" }
