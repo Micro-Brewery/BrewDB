@@ -42,7 +42,7 @@ This roadmap aligns strictly with Section 6 (Phase 1 Non-Goals and Future Evolut
 
 ## 3. Parallel Development Topology (DAG & Convergence Points)
 
-M0.4 leads into M1. Vortex codecs in M2.4 and vector kernels in M3.1 may start early on their own prerequisites. M2.3 verifies managed metadata end to end. M2.8 integrates file-backed tables and M3.4 exercises them through SQL. Arrows indicate prerequisites.
+M0.4 leads into M1. After M2.2c-1 delivers in-memory Vortex file support, manifest integration in M2.2c-2 and data file development in M2.4 can proceed in parallel. Vector kernels in M3.1 can start after M0.2. M2.3 verifies managed metadata end to end. M2.8 integrates file-backed tables and M3.4 exercises them through SQL. Arrows indicate prerequisites.
 
 ```mermaid
 flowchart LR
@@ -63,14 +63,19 @@ flowchart LR
 
     subgraph T2["Track 2 · Columnar Format & Table Storage"]
         direction LR
-        M24["M2.4 In-House brew-vortex (13 Codecs)"]
+        M24["M2.4 Vortex data files and 13 codecs"]
         M25["M2.5 4 KiB PK LSM-SST (primary_key_lsm_v1)"]
         M26["M2.6 Mem-tier / Inline Writes & I16"]
         M27["M2.7 Deletion Vectors & Coverage"]
         M28["M2.8 Stats / TTL / Compaction / REWRITE"]
-        M22["M2.2 Cellar encoding then Catalog and BrewCatalog"]
+        M22ab["M2.2a–b Table metadata and commits"]
+        M22c1["M2.2c-1 Vortex in memory"]
+        M22c2["M2.2c-2 Manifest root and leaves"]
+        M22def["M2.2d–f Checkpoints, Catalog and BrewCatalog"]
         M23["M2.3 Managed contract tests"]
-        M21 --> M22 --> M23 --> M25
+        M21 --> M22ab --> M22c2 --> M22def --> M23 --> M25
+        M22c1 --> M22c2
+        M22c1 --> M24
         M24 --> M25
         M25 --> M26 --> M27 --> M28
 
@@ -92,8 +97,8 @@ flowchart LR
 
     M01 --> M02
     M02 --> M03
-    M02 --> M24
-    M03 --> M24
+    M02 --> M22c1
+    M03 --> M22c1
     M02 --> M31
     M01 --> H1
 
@@ -184,8 +189,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 5 | `brew-ledger` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | Versioned keys, snapshots, conditional transactions and decision lookup. Embedded storage uses SlateDB. |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | Persistent Ledger and private filesystem adapter. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `TransactionManager`, `Transaction`, `MetaTransaction`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
-| 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
-| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.2a`–`M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, checkpoint, 2PC. |
+| 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.2c-1`, `M2.4` | In-memory reads and writes of complete Vortex files, basic array encodings, `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
+| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.2a`–`M2.2b`, `M2.2c-2`, `M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `ManifestRoot`, `ManifestLeaf`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, checkpoint, 2PC. |
 | 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2e`–`M2.3`, `M3.2` | `BrewCatalog`, database-local DDL coordination, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
@@ -319,8 +324,9 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 - **M2.2a · Table metadata encoding**. Requires `M2.1`. Implement the native [TableMetadata](design/cellar.md#cellar-metadata) binary format in `brew-cellar` with a fixed header, CRC32C and sequential tag-length-payload sections. Run `cargo test --locked -p brew-cellar` for golden bytes, deterministic round trips, compatibility and corrupt inputs.
 - **M2.2b · Commit encoding**. Reuse binary primitives for dedicated Commit, Action and batched DataFile layouts. Verify single and bulk writes, action order, replacement groups and rejection of unknown actions. Run `cargo test --locked -p brew-cellar --test commit_encoding --test table_state` for golden bytes and full and suffix replay of 100,000 decoded commits.
-- **M2.2c · Manifest encoding**. Define the ManifestRoot directory and ManifestLeaf layout. Verify random access, partition pruning and removal masks keyed by original positions.
-- **M2.2d · Checkpoint recovery**. Encode checkpoints and immutable object references. Compare full replay with checkpoint plus suffix replay and reject corrupt or missing references.
+- **M2.2c-1 · In-memory Vortex files**. Requires `M0.2` and `M0.3`. Implement reads and writes of complete Vortex files in memory in `brew-vortex`, with the basic standard array encodings needed for manifests. Keep the API generic. Cellar owns the manifest schema. Cross-read files in both directions with a pinned official reference implementation for the supported subset. Check types, nulls, row order and values. Reject truncated files and unsupported encodings.
+- **M2.2c-2 · Manifest encoding**. Requires `M2.2b` and `M2.2c-1`. In `brew-cellar`, encode the `ManifestRoot` directory, inline entries and removal masks in Cellar's native binary format. Each immutable `ManifestLeaf` is a complete Vortex file with one row per `DataFile`. M2.2f stores each managed leaf's bytes directly as a Ledger value. Verify random access, partition pruning, removal masks keyed by original row positions and leaf reuse across snapshots. Across leaf sizes, compare encoded bytes, read and write times and memory use against M2.2b batch `AddFiles` with identical entries.
+- **M2.2d · Checkpoint recovery**. Requires `M2.2c-2`. Encode checkpoints and immutable object references. Compare full replay with checkpoint plus suffix replay and reject corrupt or missing references.
 - **M2.2e · Logical model review**. Requires `M2.2d`. In `brew-catalog`, define identity, naming conflicts, lifecycle and transaction visibility for databases, schemas, tables and views. Separate durable registration from live attachments. Review these semantics before M2.2f.
 - **M2.2f · Persistence mapping**. Requires reviewed M2.2e semantics. Design records, indexes, encoding, compatibility and conditional updates. Persist registrations and managed namespaces, table definitions, schemas, Actions, snapshots, checkpoints, inline records and transaction decisions in Ledger. The filesystem holds immutable data files. Inject the adapter directly in tests and wire the Engine in M3.4.
   - Advance the high-water mark in a Ledger transaction. Store managed roots and leaves in Ledger. Test concurrent reservations, lost replies, retained references and crash recovery.
@@ -335,11 +341,11 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M2.4` · In-House `brew-vortex`, 13 `main`-Parity Codecs & Official Interoperability
 
 - **Crates:** `brew-vortex` (Layer 1, zero `arrow`/`parquet`/`csv` dependencies).
-- **Prerequisites:** `M0.2`, `M0.3` (directly consumes the real 11 `Form` types of `brew-vector` frozen in `M0.2` and `brew-runtime` from `M0.3`; runs in parallel with M1).
+- **Prerequisites:** `M2.2c-1`. Extend in-memory file support and standard encodings with data file I/O and high-performance codecs.
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Section 2):
-  - Implement 4 KiB-friendly `.vortex` physical layout (Row Group `122,880` rows = `15 × 8192`, Part `8,192` rows, `"VTXF"` magic & CRC32C postscript);
+  - Implement 4 KiB-friendly `.vortex` physical layout (Row Group `122,880` rows = `15 × 8192`, Part `8,192` rows, `"VTXF"` magic and standard Vortex file trailer);
   - Support stable field IDs, physical types and generic Footer metadata. Test tail reads and corruption handling. Cellar interprets `cellar.file_seq` and `cellar.schema_id`.
-  - Implement all 13 `main`-parity encodings: 7 integer (`Constant`, FastLanes 1024 `BitPacked`, `Delta`, `Rle`, `Dict`, `Sparse`, `Strided`; `MAX_DEPTH = 3`) + 6 string (`Constant`, `Plain`, `Fsst`, `Dict`, `Front`, `Lz`; `MAX_DEPTH = 2`) + cross-column `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`;
+  - Complete all 13 `main`-parity encodings: 7 integer (`Constant`, FastLanes 1024 `BitPacked`, `Delta`, `Rle`, `Dict`, `Sparse`, `Strided`; `MAX_DEPTH = 3`) + 6 string (`Constant`, `Plain`, `Fsst`, `Dict`, `Front`, `Lz`; `MAX_DEPTH = 2`) + cross-column `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`;
   - Enforce clean separation between official standard encodings (`vortex_core_v1`), `brew.*` extensions (`vortex_brew_ext_v1`), and `vortex_interop_strict_standard = true`;
   - Implement `8,192`-row contiguous-window sampled `Chooser` (`CODED_SLACK = 64`), `tally` telemetry gate, synchronous footer stats + 12-bit HLL / KMV (`k = 4096`) sketches, predicate/Runtime Filter pruning, and 2-layer late column fetch.
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Items 1–2):

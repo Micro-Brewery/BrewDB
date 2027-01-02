@@ -42,7 +42,7 @@
 
 ## 3. 并行开发拓扑（DAG 与汇合点）
 
-主线从 M0.4 进入 M1。M2.4 的 Vortex 编码与 M3.1 的向量内核只依赖各自的底层契约，允许提前并行。M2.3 是首个可验收的托管元数据闭环。M2.8 汇合真实数据读写，M3.4 再通过 SQL 验收。图中的箭头表示前置依赖。
+主线从 M0.4 进入 M1。M2.2c-1 提供内存中的 Vortex 文件读写，随后 M2.2c-2 的清单集成与 M2.4 的数据文件开发可以并行。M3.1 的向量内核可在 M0.2 后启动。M2.3 是首个可验收的托管元数据闭环。M2.8 汇合真实数据读写，M3.4 再通过 SQL 验收。图中的箭头表示前置依赖。
 
 ```mermaid
 flowchart LR
@@ -63,14 +63,19 @@ flowchart LR
 
     subgraph T2["工作流 2 · 列式文件与表存储线"]
         direction LR
-        M24["M2.4 自研 brew-vortex (13 编码)"]
+        M24["M2.4 Vortex 数据文件与 13 种编码"]
         M25["M2.5 4 KiB 主键 LSM-SST (primary_key_lsm_v1)"]
         M26["M2.6 Mem-tier / 内联小写与 I16"]
         M27["M2.7 Deletion Vector 与 Coverage"]
         M28["M2.8 统计 / TTL / Compaction / REWRITE"]
-        M22["M2.2 Cellar encoding then Catalog and BrewCatalog"]
+        M22ab["M2.2a–b 表元数据与提交"]
+        M22c1["M2.2c-1 Vortex 内存读写"]
+        M22c2["M2.2c-2 清单根与叶"]
+        M22def["M2.2d–f 检查点、Catalog 与 BrewCatalog"]
         M23["M2.3 Managed contract tests"]
-        M21 --> M22 --> M23 --> M25
+        M21 --> M22ab --> M22c2 --> M22def --> M23 --> M25
+        M22c1 --> M22c2
+        M22c1 --> M24
         M24 --> M25
         M25 --> M26 --> M27 --> M28
 
@@ -92,8 +97,8 @@ flowchart LR
 
     M01 --> M02
     M02 --> M03
-    M02 --> M24
-    M03 --> M24
+    M02 --> M22c1
+    M03 --> M22c1
     M02 --> M31
     M01 --> H1
 
@@ -184,8 +189,8 @@ flowchart LR
 | 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 版本化键值、快照、条件事务与决议查询，嵌入式后端采用 SlateDB |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `TransactionManager`、`Transaction`、`MetaTransaction`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
-| 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
-| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.2a`–`M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
+| 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.2c-1`, `M2.4` | 内存中的完整 Vortex 文件读写与基础数组编码、`.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
+| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.2a`–`M2.2b`, `M2.2c-2`, `M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `ManifestRoot`, `ManifestLeaf`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
 | 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2e`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
@@ -319,8 +324,9 @@ flowchart LR
 
 - **M2.2a · 表元数据编码**。依赖 `M2.1`。在 `brew-cellar` 实现 [TableMetadata](design/cellar.md#cellar-metadata) 的原生二进制格式，使用固定对象头、CRC32C 和按序排列的标签、长度与载荷。运行 `cargo test --locked -p brew-cellar`，验证固定字节样例、确定性往返、兼容性与损坏输入。
 - **M2.2b · 提交编码**。复用基础读写逻辑，为 Commit、Action 与批量 DataFile 设计专用布局。验证单文件和批量写入、动作顺序、替换分组和未知动作拒绝。 运行 `cargo test --locked -p brew-cellar --test commit_encoding --test table_state`，验证固定字节样例并对十万次提交的解码结果执行全量和后缀回放。
-- **M2.2c · 清单编码**。定义 ManifestRoot 目录和 ManifestLeaf 布局。验证随机定位、分区裁剪和原始位置对应的删除掩码。
-- **M2.2d · 检查点恢复**。编码检查点和不可变对象引用。比较完整回放与从检查点重放后缀的结果，拒绝损坏或缺失的引用。
+- **M2.2c-1 · Vortex 内存读写**。依赖 `M0.2` 和 `M0.3`。在 `brew-vortex` 自研完整 Vortex 文件的内存读写，支持清单所需的基础标准数组编码。保持接口通用，清单 Schema 归 Cellar。固定官方参考实现版本，对支持的子集双向交叉读写，核对类型、空值、行序和数据，拒绝截断文件和不支持的编码。
+- **M2.2c-2 · 清单编码**。依赖 `M2.2b` 和 `M2.2c-1`。`brew-cellar` 用 Cellar 原生二进制编码 `ManifestRoot` 的目录、内联条目和删除掩码。每个不可变 `ManifestLeaf` 是一个完整的 Vortex 文件，每行对应一个 `DataFile`。M2.2f 将托管叶的文件字节直接存为 Ledger 值。验证随机定位、分区裁剪、按原始行号应用删除掩码及旧快照复用。针对不同叶规模，用相同条目与 M2.2b 批量 `AddFiles` 对比编码大小、读写耗时和内存占用。
+- **M2.2d · 检查点恢复**。依赖 `M2.2c-2`。编码检查点和不可变对象引用。比较完整回放与从检查点重放后缀的结果，拒绝损坏或缺失的引用。
 - **M2.2e · 逻辑模型评审**。依赖 `M2.2d`。在 `brew-catalog` 明确数据库、Schema、表和视图的身份、命名冲突、生命周期与事务可见性，区分持久注册和运行时挂载。先评审这些语义，再进入 M2.2f。
 - **M2.2f · 持久化映射**。依赖已评审的 M2.2e。设计注册记录、索引、编码、兼容性与条件更新。通过 Ledger 保存注册信息及托管 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议。不可变数据文件仍由文件系统保存。测试直接注入适配器，M3.4 接入 Engine。
   - Ledger 事务推进号段上界。托管清单根和叶由 Ledger 保存，验证并发预留、响应丢失、旧快照引用和崩溃恢复。
@@ -335,11 +341,11 @@ flowchart LR
 #### `M2.4` · 自研 `brew-vortex`、13 种主线对等编码与官方互操作
 
 - **涉及 Crate**：`brew-vortex`（Layer 1，零 `arrow`/`parquet`/`csv` 依赖）。
-- **前置依赖**：`M0.2`、`M0.3`（直接消费 `M0.2` 冻结的真实 `brew-vector` 11 种 `Form` 类型与 `M0.3` `brew-runtime`，可与 M1 并行开发）。
+- **前置依赖**：`M2.2c-1`。复用内存读写与标准编码，扩展到数据文件 I/O 和高性能编解码。
 - **核心交付内容**（依据 [cellar.md](design/cellar.md) 第 2 节）：
-  - 实现 `.vortex` 4 KiB 块友好物理布局（Row Group `122,880` 行 = `15 × 8192`、Part `8,192` 行、`"VTXF"` 魔数与 CRC32C Postscript）；
+  - 实现 `.vortex` 4 KiB 块友好物理布局（Row Group `122,880` 行 = `15 × 8192`、Part `8,192` 行、`"VTXF"` 魔数，文件尾遵循官方规范）；
   - 支持稳定字段 ID、物理类型和通用 Footer 键值元数据，验证尾读与损坏检测。Cellar 负责解释 `cellar.file_seq` 和 `cellar.schema_id`。
-  - 实现 13 种 `main`-parity 编码：7 种整数（`Constant`、`BitPacked` FastLanes 1024、`Delta`、`Rle`、`Dict`、`Sparse`、`Strided`，`MAX_DEPTH = 3`）+ 6 种字符串（`Constant`、`Plain`、`Fsst`、`Dict`、`Front`、`Lz`，`MAX_DEPTH = 2`）+ 跨列 `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`；
+  - 补齐 13 种 `main`-parity 编码：7 种整数（`Constant`、`BitPacked` FastLanes 1024、`Delta`、`Rle`、`Dict`、`Sparse`、`Strided`，`MAX_DEPTH = 3`）+ 6 种字符串（`Constant`、`Plain`、`Fsst`、`Dict`、`Front`、`Lz`，`MAX_DEPTH = 2`）+ 跨列 `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`；
   - 严格隔离官方标准编码（`vortex_core_v1`）与 `brew.*` 扩展编码（`vortex_brew_ext_v1`）及 `vortex_interop_strict_standard = true` 纯标准模式；
   - 实现 `8,192` 行连续窗口采样 `Chooser`（`CODED_SLACK = 64`）、`tally` 观测门禁、同步 Footer 统计 + 12-bit HLL / KMV（`k = 4096`）Sketch、谓词/Runtime Filter 裁剪与两层延迟取列。
 - **强制自动化验收门禁**（[cellar.md](design/cellar.md) 第 8.2 节第 1–2 项）：
