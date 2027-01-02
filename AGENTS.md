@@ -30,7 +30,7 @@ cargo test --workspace
 ```
 
 - Run the dependency tree checks and implemented slice tests in [roadmap §6.2](docs/en/roadmap.md#62-mandatory-m0-ci-gate-commands). Also inspect `cargo tree -p brew-runtime --edges normal`. Verify that `brew-vector` and `brew-runtime` are independent and that `brew-tap/client` is enabled for `brewtap` and disabled for `brew-server`. Check actual test counts. For M0.4 run the filesystem contract and Unix process recovery targets. Use a disposable MinIO bucket for the separate s3 feature run.
-- Check `cargo xtask --help` and `xtask/src/main.rs` for available tasks. Only `check-deps` is implemented. There is no `ci` or `bench` subcommand or checked-in GitHub Actions workflow. Report `cargo deny` failures against `deny.toml` separately from `check-deps`, even if reproduced on the base.
+- Check `cargo xtask --help` and `xtask/src/main.rs` for available tasks. Run `cargo xtask vortex-compat` when changing Vortex support and `cargo xtask vortex-compat --full` when changing wire encodings or updating the reference version. There is no `ci` or `bench` subcommand or checked-in GitHub Actions workflow. Report `cargo deny` failures against `deny.toml` separately from `check-deps`, even if reproduced on the base.
 
 ## SQL and performance gates
 

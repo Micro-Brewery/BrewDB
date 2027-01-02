@@ -92,6 +92,12 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 - Layouts include standard Struct, Chunked and Flat. Unsigned columns use unpatched FastLanes BitPacked with optional FOR when padded blocks save payload bytes. They decode to Flat vectors. Standard constants, boolean bitmaps and VarBin use the same vector interface.
 - [Interop tests](../../../crates/brew-vortex/tests/interop.rs) cover this subset with Vortex 0.99.0. FlatBuffers bindings and Protobuf messages describe the wire format. The official engine runs only in a separate verification project.
 
+**Compatibility gate**. The [isolated reference project](../../../crates/brew-vortex/tests/reference/Cargo.toml) pins Vortex 0.99.0 and explicitly enables `core2026.08.3`. This targets the supported subset above. New standard encodings need both a positive wire check and a rejection case. Preserve old samples when updating the reference.
+
+- `cargo test --locked -p brew-vortex` checks the [fixture inventory](../../../crates/brew-vortex/tests/fixtures/manifest.json), CRC32, logical fields, physical encoding trees, metadata bytes and both 7-bit FastLanes payloads without building upstream.
+- `cargo xtask vortex-compat` regenerates three official files in a temporary directory, verifies their bytes against the pinned fixtures and cross-reads 17 seeded integer cases plus mixed and nullable data. Both engines compare values against the input rules. Different writers may legally choose different layouts.
+- `cargo xtask vortex-compat --full` extends the matrix to 80 cases, including every unpatched width 1–31 for UInt32 and 1–63 for UInt64. Use a toolchain supported by the reference project (tested on Rust 1.98.1). Artifacts remain under `target/vxinterop/`.
+
 **M2.2c-2 · Manifests.** Cellar owns the leaf schema and the mapping from physical rows to file entries. One immutable leaf occupies one complete Vortex file. The root holds the directory, inline entries and removal masks in Cellar's binary format. Mask positions refer to original rows before filtering. A managed Ledger value can hold the entire leaf. Projection saves decoding work even when the backend returns all bytes.
 
 **M2.4 · Data files.** The following alignment, statistics and encoding policies target large data files. Small in-memory files need no 4 KiB padding per column.

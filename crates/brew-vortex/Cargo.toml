@@ -16,3 +16,7 @@ brew-runtime.workspace = true
 brew-vector.workspace = true
 flatbuffers.workspace = true
 prost.workspace = true
+
+[dev-dependencies]
+crc32fast.workspace = true
+serde_json.workspace = true

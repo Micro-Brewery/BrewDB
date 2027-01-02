@@ -92,6 +92,12 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 - 支持标准 Struct、Chunked、Flat 布局。无符号整数在整块填充后仍能节省载荷空间时使用无补丁 FastLanes BitPacked，可叠加 FOR。解码后返回 Flat。标准常量、布尔位图和 VarBin 等由同一套向量接口处理。
 - [互操作测试](../../../crates/brew-vortex/tests/interop.rs) 使用 Vortex 0.99.0 的受支持子集。FlatBuffers 绑定和 Protobuf 消息只描述线格式。官方引擎仅用于工作区外的验证。
 
+**兼容性验收**。[独立参考工程](../../../crates/brew-vortex/tests/reference/Cargo.toml) 固定 Vortex 0.99.0，显式启用 `core2026.08.3`，只验收上述支持子集。新增标准编码须同时覆盖实际编码命中和拒绝用例。升级参考版本时保留历史样例。
+
+- `cargo test --locked -p brew-vortex` 校验[夹具清单](../../../crates/brew-vortex/tests/fixtures/manifest.json)、CRC32、逻辑字段、物理编码树、元数据字节和两列 7 位 FastLanes 载荷，无需编译官方工程。
+- `cargo xtask vortex-compat` 在临时目录重新生成三份官方文件，逐字节核对固定夹具，双向读取 17 组固定种子的整数样例以及混合类型和可空数据。两端依据输入规则校验值。不同 Writer 可选择不同的合法布局。
+- `cargo xtask vortex-compat --full` 扩展至 80 组，覆盖 UInt32 的 1–31 位和 UInt64 的 1–63 位无补丁编码。参考工程使用其支持的工具链，已验证 Rust 1.98.1。产物保存在 `target/vxinterop/`。
+
 **M2.2c-2 · 清单**。Cellar 定义叶的 Schema 和物理行到文件条目的映射。每个不可变叶使用一个完整 Vortex 文件。根用 Cellar 原生二进制格式保存目录、内联条目和删除掩码。掩码位置以过滤前的原始行号为准。托管模式可将整叶存成一个 Ledger 值。即使后端返回全部字节，列投影仍可减少解码工作。
 
 **M2.4 · 数据文件**。以下对齐、统计与编码策略面向大型数据文件。小型内存文件无需为每列填充至 4 KiB。

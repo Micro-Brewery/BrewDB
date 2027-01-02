@@ -18,9 +18,31 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("vortex-compat") => {
+            if args.len() > 2 || args.get(1).is_some_and(|arg| arg != "--full") {
+                eprintln!("Usage: cargo xtask vortex-compat [--full]");
+                return ExitCode::FAILURE;
+            }
+            let status = std::process::Command::new("sh")
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+                .arg("crates/brew-vortex/tests/reference/verify.sh")
+                .args(&args[1..])
+                .status();
+            match status {
+                Ok(s) if s.success() => ExitCode::SUCCESS,
+                Ok(s) => {
+                    eprintln!("Vortex verification failed ({s})");
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!("Cannot run the Vortex reference script: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("--help" | "-h" | "help") | None => {
             println!(
-                "BrewDB xtask\n\nUsage:\n  cargo xtask check-deps    Validate 23-member 5-layer DAG, 8 dependency guardrails, and feature isolation"
+                "BrewDB xtask\n\nUsage:\n  cargo xtask check-deps    Validate 23-member 5-layer DAG, 8 dependency guardrails, and feature isolation\n  cargo xtask vortex-compat [--full]    Cross-read Vortex fixtures and generated cases"
             );
             ExitCode::SUCCESS
         }

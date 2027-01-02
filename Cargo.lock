@@ -352,8 +352,10 @@ dependencies = [
  "brew-common",
  "brew-runtime",
  "brew-vector",
+ "crc32fast",
  "flatbuffers",
  "prost",
+ "serde_json",
 ]
 
 [[package]]
