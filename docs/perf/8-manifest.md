@@ -1,66 +1,118 @@
-# 8. Manifest snapshots and batched AddFiles
+# 8. Columnar manifests, row manifests and batched AddFiles
 
-At 8,192 files, a root and leaf took 142,345 bytes, 8.5% more than a batched AddFiles commit. First encoding took 14.1% less time, while full reconstruction took 54.2% more time. Peak incremental heap grew by 160% on write and 19% on read. Re-encoding a root with its unchanged leaf cached took 0.88 µs and allocated 272 peak bytes. The cached leaf itself still occupies memory.
+For 8,192 files, restoring column batches took 1.37 ms versus 2.36 ms for the row manifest (42.1% less time). Peak incremental heap dropped 78.8% to 429,716 bytes and retained heap dropped 68.3% to 363,764 bytes. Both snapshots took 142,345 bytes, 8.5% more than AddFiles. A 64-file snapshot still took 4.7 times the space of its commit.
 
-Uniform numeric columns account for most of the initial space penalty. Encoding those columns as constants reduced the 8,192-file image from 437,177 to 142,345 bytes and cut first encode time by 46%. This data has six constant numeric columns. More heterogeneous data may benefit less. At 64 files the final snapshot still used 4.68 times the bytes and took 7.27 times the write time of the commit. Keep the compact append path for small changes. These measurements do not establish a crossover for inline manifest entries.
+**Write cost.** Sealing columns during construction moved work out of the encoder. At 8,192 files the first encode took 41.6% less time, but construction took 50.8% longer. Together they took 12.3% longer than the row version. Combined time also rose 10.8% at 1,024 entries. The change at 65,536 was small (+0.7%). Cached encode medians increased at 64 and 1,024 entries, both by less than 0.1 µs.
 
-| Files | Codec | Bytes | Encode µs | Decode µs | Cached encode µs | Encode peak B | Decode peak B | Cached peak B |
-|---:|:---|---:|---:|---:|---:|---:|---:|---:|
-| 64 | AddFiles | 1105 | 6.71 [6.67, 6.80] | 12.19 [11.94, 12.41] | – | 2048 | 13216 | – |
-| 64 | Before constants | 7391 | 51.78 [49.26, 54.18] | 49.97 [49.60, 51.63] | 0.32 [0.30, 0.33] | 20733 | 18649 | 272 |
-| 64 | Root + leaf | 5175 | 48.76 [45.90, 51.77] | 46.01 [45.08, 46.80] | 0.31 [0.29, 0.33] | 15072 | 16672 | 272 |
-| 1024 | AddFiles | 16466 | 126.61 [124.24, 130.36] | 192.74 [188.47, 200.52] | – | 32768 | 212744 | – |
-| 1024 | Before constants | 56889 | 243.37 [231.47, 250.92] | 416.43 [401.87, 426.31] | 0.45 [0.42, 0.47] | 197358 | 254600 | 272 |
-| 1024 | Root + leaf | 20105 | 155.92 [151.71, 161.60] | 341.78 [333.82, 345.44] | 0.45 [0.42, 0.49] | 94333 | 254600 | 272 |
-| 8192 | AddFiles | 131154 | 1024.79 [1016.71, 1042.37] | 1533.16 [1521.91, 1569.92] | – | 262144 | 1700824 | – |
-| 8192 | Before constants | 437177 | 1630.06 [1624.13, 1632.66] | 3041.76 [3031.21, 3051.63] | 0.83 [0.77, 0.90] | 1555182 | 2029400 | 272 |
-| 8192 | Root + leaf | 142345 | 880.21 [874.20, 886.43] | 2364.55 [2358.80, 2378.15] | 0.88 [0.83, 1.05] | 681549 | 2029400 | 272 |
-| 65536 | AddFiles | 1048659 | 9232.38 [9169.83, 9300.09] | 13904.96 [13790.00, 14077.92] | – | 2097152 | 13606464 | – |
-| 65536 | Before constants | 3489899 | 13582.85 [13507.72, 13768.69] | 26562.83 [26370.39, 27169.35] | 2.72 [2.60, 2.92] | 8551248 | 16228800 | 272 |
-| 65536 | Root + leaf | 1131018 | 7242.44 [7220.96, 7282.31] | 21212.29 [21165.64, 21400.37] | 2.78 [2.58, 3.07] | 3379248 | 16228800 | 272 |
+**Read cost.** Exporting all owned files took 13–48% longer across all sizes. This forces column readers to recreate each object and its partition bytes. Summing sizes through borrowed file views took 40% longer at 8,192 and also regressed for smaller leaves. At 65,536 it took 40% less time. Partition export slowed at 64 and 1,024 entries and improved at 65,536. Its 8,192-entry quartile intervals overlap. These measurements use the public iterator, so they do not measure a dedicated vector aggregate.
 
-## What each number includes
+## Measurement
 
-The base uses one M2.2b Commit with one AddFiles action. The candidate uses one full immutable Vortex leaf and its native directory with no removals or inline tail. Both start with the same ordered DataFile values. File numbers are sequential and entries share a generation, schema, partition spec, sort order and sequence range. There are 16 equal groups of four-byte partition tags. Row counts and byte sizes vary. This favors the compact delta and shared layout fields of AddFiles. The byte columns count the complete commit or the complete directory plus file.
+Each run uses one table with 16 partitions. Sequential file numbers, a common generation, sequence bounds, schema, sort order and partition spec let the commit share layout metadata and the Vortex writer encode six numeric columns as constants. Other distributions may behave differently. Each manifest has one full leaf, no removals and no inline tail. These measurements cover in-memory calls on one core, excluding storage, checkpoint replay, SQL and concurrent readers.
 
-A first encode starts with a newly constructed input. The cached encode runs again on the original root with its encoded leaf already present. Measurements exclude source construction, equality checks and dropping the returned value. The commit reader reconstructs an action. The manifest reader restores a queryable root, including metadata validation. No commit replay, pruning, point lookup, storage access or SQL runs in these timings. Every iteration compares all decoded entries with the input and checks cached output bytes.
+- `base` wraps the entries in a single M2.2b AddFiles action. Its decoder returns a commit. Both manifest decoders restore a queryable root including validation, removal state and a reference to the original encoded leaf.
+- `row` holds one shared file object per physical row. `col` retains column batches and borrows fields on demand. Changes to validation and file number deduplication also affect restoration time.
+- Build consumes an already allocated input vector. First encode starts with a fresh object. Build + encode times a second, independent construction through first encoding. The output and its source both remain live. Cached encode reuses the original sealed leaf. Source input preparation, verification, and dropping returned objects are outside the timer.
+- The warm reads sum live file sizes, return owned descriptions for partition 9, and export every owned description. Each result is compared with the source. Both manifest builds emit identical root and leaf bytes for each size.
+- Tables show medians [Q1, Q3] with inclusive linear interpolation. Each version ran twice in forward then reverse order pinned to logical CPU 16, with four warmups followed by 15 samples per size per pass. An earlier run invalidated by a source edit remains under `prelim/`. No timed results from the final run were dropped. A separate System allocator probe records peak live requested bytes above the start of each operation and the net retained bytes after decode. It excludes already resident inputs, allocator overhead and RSS. Build + encode includes the effect of releasing the input vector. The reported heap sample follows four warmups.
 
-Timing uses two sequential runs per codec in A–B–C–C–B–A order pinned to logical CPU 16. Each size has four warmups and 15 measured operations per run. Cells show median [Q1, Q3] of the 30 single-operation wall times with inclusive linear interpolation. All 960 measurements including cache hits are retained. The separate heap pass uses the same inputs, four warmups and one measured operation per size. A counting wrapper around Rust System records the peak increase in live requested allocation bytes relative to operation entry. Reallocations replace the previous size on success. This includes scratch buffers and returned allocations. Existing input buffers, prior cache contents and previously allocated shared bytes contribute no new bytes. The counts exclude allocator overhead, stack, transient internal realloc copies and RSS.
+## Writing and restoring in microseconds
+
+| Entries | Version | Bytes | Build | First encode | Build + encode | Cached encode | Decode |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 64 | base | 1,105 | 0.11 [0.06, 0.18] | 11.90 [6.74, 17.45] | 16.15 [6.45, 16.93] | – | 25.98 [12.28, 31.72] |
+| 64 | row | 5,175 | 9.76 [9.62, 9.89] | 46.47 [44.57, 48.39] | 52.69 [52.00, 56.87] | 0.34 [0.33, 0.35] | 47.55 [46.80, 48.27] |
+| 64 | col | 5,175 | 15.39 [15.06, 15.56] | 37.95 [37.01, 40.09] | 50.40 [49.64, 54.40] | 0.41 [0.39, 0.42] | 37.94 [37.47, 38.98] |
+| 1,024 | base | 16,466 | 0.07 [0.06, 0.09] | 126.65 [120.59, 148.70] | 127.40 [124.64, 148.00] | – | 195.55 [191.12, 206.43] |
+| 1,024 | row | 20,105 | 146.28 [139.64, 147.26] | 151.34 [144.63, 156.03] | 285.13 [278.42, 289.99] | 0.47 [0.44, 0.53] | 318.57 [311.47, 328.81] |
+| 1,024 | col | 20,105 | 224.50 [214.68, 228.22] | 99.68 [96.03, 104.75] | 315.84 [307.33, 327.30] | 0.48 [0.46, 0.49] | 202.47 [194.05, 205.11] |
+| 8,192 | base | 131,154 | 0.11 [0.10, 0.12] | 1033.50 [1028.79, 1046.26] | 1025.73 [1022.58, 1035.82] | – | 1569.56 [1561.33, 1589.05] |
+| 8,192 | row | 142,345 | 1165.88 [1163.20, 1169.42] | 882.90 [878.01, 887.59] | 2030.44 [2026.85, 2040.53] | 0.81 [0.76, 0.89] | 2359.57 [2349.41, 2368.46] |
+| 8,192 | col | 142,345 | 1758.06 [1753.23, 1774.57] | 515.67 [511.08, 523.47] | 2279.26 [2269.61, 2474.95] | 0.79 [0.74, 0.88] | 1367.02 [1357.32, 1378.33] |
+| 65,536 | base | 1,048,659 | 0.12 [0.11, 0.14] | 9289.00 [9211.45, 9444.21] | 9591.16 [9475.95, 9842.34] | – | 15404.55 [15254.72, 15650.73] |
+| 65,536 | row | 1,131,018 | 11140.90 [10856.14, 11738.56] | 7670.32 [7292.00, 7861.86] | 18831.44 [18489.07, 19545.40] | 3.11 [2.83, 3.64] | 22349.22 [21759.82, 23207.87] |
+| 65,536 | col | 1,131,018 | 15027.75 [14985.06, 15244.48] | 4187.16 [4160.30, 4254.60] | 18959.75 [18892.74, 19107.60] | 1.96 [1.84, 2.12] | 10794.44 [10767.32, 10893.85] |
+
+## Warm reads in microseconds
+
+| Entries | Version | Sum sizes | Select partition | Export all |
+|---:|:---|---:|---:|---:|
+| 64 | row | 0.19 [0.18, 0.20] | 0.81 [0.76, 0.83] | 6.02 [5.50, 6.26] |
+| 64 | col | 0.35 [0.34, 0.36] | 1.01 [0.99, 1.04] | 7.65 [7.49, 7.74] |
+| 1,024 | row | 1.26 [1.09, 1.33] | 7.82 [7.58, 7.96] | 68.62 [62.48, 75.18] |
+| 1,024 | col | 3.45 [3.32, 3.52] | 8.62 [8.43, 8.86] | 101.59 [90.00, 107.10] |
+| 8,192 | row | 19.10 [18.88, 19.51] | 49.43 [44.81, 50.11] | 513.16 [460.20, 556.25] |
+| 8,192 | col | 26.77 [25.07, 26.94] | 47.85 [47.55, 48.03] | 668.24 [663.50, 698.87] |
+| 65,536 | row | 336.21 [317.33, 352.83] | 457.03 [438.32, 501.56] | 5004.66 [4201.17, 5289.38] |
+| 65,536 | col | 201.56 [201.00, 208.39] | 369.56 [360.22, 376.81] | 5671.12 [5602.56, 5791.75] |
+
+## Incremental heap in bytes
+
+| Entries | Version | First encode peak | Build + encode peak | Decode peak | Decode retained | Export peak |
+|---:|:---|---:|---:|---:|---:|---:|
+| 64 | base | 2,048 | 2,096 | 13,216 | 12,080 | – |
+| 64 | row | 15,072 | 16,936 | 16,672 | 9,288 | 7,424 |
+| 64 | col | 15,072 | 14,032 | 9,896 | 6,132 | 7,424 |
+| 1,024 | base | 32,768 | 32,816 | 212,744 | 192,560 | – |
+| 1,024 | row | 94,333 | 134,872 | 254,600 | 143,688 | 118,784 |
+| 1,024 | col | 43,056 | 89,416 | 56,980 | 48,372 | 118,784 |
+| 8,192 | base | 262,144 | 262,192 | 1,700,824 | 1,540,144 | – |
+| 8,192 | row | 681,549 | 1,078,184 | 2,029,400 | 1,147,208 | 950,272 |
+| 8,192 | col | 423,576 | 695,832 | 429,716 | 363,764 | 950,272 |
+| 65,536 | base | 2,097,152 | 2,097,200 | 13,606,464 | 12,320,816 | – |
+| 65,536 | row | 3,379,248 | 8,625,680 | 16,228,800 | 9,175,368 | 7,602,176 |
+| 65,536 | col | 3,379,248 | 5,510,352 | 3,430,752 | 2,906,048 | 7,602,176 |
+
+## Build identities
+
+The two baselines are `c93fa08c` (AddFiles) and `5fbf0379` (row). The column build uses `f94099bd`. SHA-256 digests identify the combined candidate source list and individual binaries.
+
+```text
+8c4e2f8ef3f4c907631374e003d00e02db7498bb279e1a0d0c76a9b554aa7122  input.hash
+fa03be1a5fab9e276162f4ca564e1e5482fca7dd87a043e354031df6343e4723  base/time
+b585f323df108ec5571d2feb76e04faee392be882c4a64e9508f37ab41a4de78  base/mem
+1f0120ae1b59210169e0b4ac07dd73ccdf19703ad435e2302624cd58aa1ab500  row/time
+e8c8706c1f03d0f9d7103809dc179fc87394e68d7c9874d12f3e6f6aa9ec15cf  row/mem
+d6a79a2d60800858e906cf519ab6b259961331e9070d698162f348814a26b9f2  col/time
+c932ab3d5b7a0f2efe041093dec4295df62022d64d3a3b571e8248a35b6243ea  col/mem
+```
 
 ## Reproduction
 
-The host was Linux x86-64 KVM, Intel Xeon Platinum 8168, rustc 1.98.1 (48a229cea), release libraries and an optimized standalone driver. No hardware counters were used. Two preliminary runs failed the source hash stability check during development and are preserved separately under `trial1` and `trial2`. The three-way comparison used stable inputs. Raw files are under `target/querybrew/manifest39/`. The base library was built at `c93fa08c6b22495cc0334d1dc0ff1fd3f846fc6b` and saved before editing. The table lists the base, intermediate and final builds in order. Intermediate source hashes that differ from the final files are shown first. The final build used the following source files at `f4ad86a790f41157603cfe9b343306c9f5787496`. Also listed are the timing and heap binary SHA-256 values in that order for each build.
+Linux x86-64, Intel Xeon Platinum 8168, Rust 1.98.1. The measurements used optimized standalone builds of each revision's Cellar and Vortex libraries against shared release dependencies. Raw data and binaries are under `target/querybrew/manifest39/finalb/`. No hardware counters were collected. The following commands reproduce the comparison with Cargo release libraries. Save the Rust block as `bench.rs` under that directory. Set `COL` to the candidate revision containing this report.
 
-```text
-c18ab0f3e51c3361e76519c262c6b9549f8b9dbf35575b495da7401fcac68f5d  crates/brew-cellar/src/encoding/manifest_leaf.rs
-4a56976504bbb074c71f1371b0a272f147d1f3c104208f291156583f0ee2ffcd  crates/brew-cellar/src/manifest.rs
-8a6eb4b08e2605fc891ec837517c0ea315eda8b7f35d86d51fce5d6f692afacb  crates/brew-cellar/src/encoding/manifest.rs
-2aefe279988486a6eea7ea5d108e2e7060b4e3d34d6537f58130d378f6455262  crates/brew-cellar/src/encoding/manifest_leaf.rs
-3b7df3bbdcdfe1f85d16366e3c5d09760759752d85b978ea5cb5b1f5f73006fa  crates/brew-cellar/src/encoding/binary.rs
-a82c6123ad78fbfd5602865171f74528a783af18ab0490521a8320d81d1929cf  crates/brew-cellar/src/encoding/commit.rs
-974f2e3e325458f7b3f19d4c9f64b379aa6f85d18cc7f53a3e604945453954ba  crates/brew-cellar/src/encoding/mod.rs
-6291cee79d121dd1fb98a8f4917e9b31dd1589400c14711af8a350e6e0b6688a  crates/brew-cellar/src/lib.rs
-5b7533ccc1f6185d451c4d32305202166cd86954a1f8146dd81ede04c34ca8df  crates/brew-vortex/src/reader.rs
-f7d137653a8f4b8ee5dac860caf8da5ea598d971d1eb409b7cb0ace1bab9a173  target/querybrew/manifest39/base-time
-92a709020d24344a7066f56e561c66c7ae0e4c5eb5476158c863195255aa5a10  target/querybrew/manifest39/base-mem
-b839e84e5464503bb39e6da27bf4659dc31c441a3d22c27e284e4e1f8821c134  plain-time
-3e96b27a1b4d3022beec8392eeb8c86977e2c64cdf12de473933791290de1f03  plain-mem
-d56fb5b681aa7d9f392d332d6ed8190beab58462a95eb3d363ad21fc2fee8a15  target/querybrew/manifest39/leaf-time
-f67351f03335db8bbe0a3e9a8adbca29c291924557b515e17ccf6fbd53fea43e  target/querybrew/manifest39/leaf-mem
-```
-
-In a disposable checkout save the next two blocks to `target/querybrew/manifest39/build` and `target/querybrew/manifest39/bench.rs`. Run `bash target/querybrew/manifest39/build base` on the base revision. Keep the outputs and switch to the candidate for `bash target/querybrew/manifest39/build leaf`. To reproduce the intermediate variant, in the candidate replace the numeric column macro body in `manifest_leaf.rs` with `Vector::from_flat(Ty::$ty, Validity::all_valid(), Data::$ty(Buffer::from_vec(files.iter().map($value).collect())))?` so every numeric column starts flat. Run `bash target/querybrew/manifest39/build leaf` with this change before building the final variant and rename `leaf-time` and `leaf-mem` to `plain-time` and `plain-mem` respectively. Restore the source and build the final variant. Run the last shell block from the repository root. Each CSV row gives file count, encoded bytes, first encode, full decode and cached encode. Time files use nanoseconds and memory files use bytes. Zero marks an inapplicable cached operation.
-
-```sh
+```bash
 set -eu
-D=target/querybrew/manifest39
-T=${CARGO_TARGET_DIR:-target}/release
-cargo build --release --locked --offline -p brew-common -p brew-cellar
-for k in time mem; do
-  rustc --edition=2024 -O --cfg "$1" --cfg "$k" "$D/bench.rs" -L dependency="$T/deps" --extern brew_cellar="$T/libbrew_cellar.rlib" --extern brew_common="$T/libbrew_common.rlib" -o "$D/$1-$k"
-  sha256sum "$D/$1-$k"
+D=$PWD/target/querybrew/manifest39/finalb
+for pair in base:c93fa08c row:5fbf0379 col:"$COL"; do
+  v=${pair%:*}
+  mkdir -p "$D/$v/src"
+  git archive "${pair#*:}" | tar -xC "$D/$v/src"
+  (
+    cd "$D/$v/src"
+    export CARGO_TARGET_DIR="$D/$v/target"
+    cargo build --release --locked -p brew-cellar -p brew-common
+    t=$CARGO_TARGET_DIR/release
+    for k in mem time; do
+      rustc -O --edition=2024 --cfg "$v" --cfg "$k" "$D/bench.rs" \
+        -L dependency="$t/deps" --extern brew_cellar="$t/libbrew_cellar.rlib" \
+        --extern brew_common="$t/libbrew_common.rlib" -o "$D/$v/$k"
+    done
+  )
+  (cd "$D/$v" && DUMP=1 taskset -c 16 ./mem >memory.csv)
+  : >"$D/$v/timing.csv"
+done
+cd "$D"
+for f in row/*.{root,leaf}; do cmp "$f" "col/${f#row/}"; done
+for v in base row col col row base; do
+  taskset -c 16 "./$v/time" >>"$v/timing.csv"
 done
 ```
+
+CSV fields are entries, encoded bytes, build, first encode, combined write, cached encode, decode, net retained, sum, partition and export. Timing rows use nanoseconds and heap rows use bytes. Zero fills unavailable fields.
+
+<details>
+<summary>Benchmark driver</summary>
 
 ```rust
 #![allow(unused)]
@@ -80,7 +132,7 @@ mod meter {
     #[global_allocator]
     static A: Heap = Heap;
     struct Heap;
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub static LIVE: AtomicUsize = AtomicUsize::new(0);
     static MAX: AtomicUsize = AtomicUsize::new(0);
     unsafe impl GlobalAlloc for Heap {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -167,51 +219,103 @@ fn main() {
                 partition: vec![Some(((16 * i / n) as i32).to_be_bytes().to_vec())],
             })
             .collect();
+        let tags = [Some(9i32.to_be_bytes().to_vec())];
+        let expected = files
+            .iter()
+            .filter(|f| f.partition == tags)
+            .cloned()
+            .collect::<Vec<_>>();
+        let sum: u128 = files.iter().map(|f| f.byte_size as u128).sum();
+        #[cfg(base)]
+        let build = |v| Commit {
+            table_id,
+            number: CommitNumber::new(4),
+            txn_id: TxnId::from_u128(0xfedcba98765473218abc9876543210ff),
+            seq_high_water: SequenceNumber::new(7),
+            actions: vec![Action::AddFiles(v)],
+        };
+        #[cfg(not(base))]
+        let build = |v| {
+            ManifestRoot::new(table_id, NonZeroUsize::new(n).unwrap())
+                .with_changes(&md, v, &[])
+                .unwrap()
+        };
         for j in 0..if cfg!(mem) { 5 } else { 19 } {
-            #[cfg(base)]
-            let src = Commit {
-                table_id,
-                number: CommitNumber::new(4),
-                txn_id: TxnId::from_u128(0xfedcba98765473218abc9876543210ff),
-                seq_high_water: SequenceNumber::new(7),
-                actions: vec![Action::AddFiles(files.clone())],
-            };
-            #[cfg(leaf)]
-            let src = ManifestRoot::new(table_id, NonZeroUsize::new(n).unwrap())
-                .with_changes(&md, files.clone(), &[])
-                .unwrap();
+            let input = files.clone();
+            let (src, b) = run(|| build(black_box(input)));
             let (wire, w) = run(|| black_box(&src).encode().unwrap());
+            let input = files.clone();
+            let ((fresh, other), both) = run(|| {
+                let value = build(black_box(input));
+                let image = value.encode().unwrap();
+                (value, image)
+            });
+            #[cfg(mem)]
+            let before = meter::LIVE.load(std::sync::atomic::Ordering::Relaxed);
             #[cfg(base)]
-            let (size, r, c) = {
-                let (dst, r) = run(|| Commit::decode(black_box(&wire)).unwrap());
+            let (dst, r) = run(|| Commit::decode(black_box(&wire)).unwrap());
+            #[cfg(not(base))]
+            let (dst, r) =
+                run(|| ManifestRoot::decode(&md, black_box(&wire.root), &wire.leaves).unwrap());
+            #[cfg(mem)]
+            let held = meter::LIVE.load(std::sync::atomic::Ordering::Relaxed) - before;
+            #[cfg(time)]
+            let held = 0;
+            #[cfg(base)]
+            let (size, c, q, p, s) = {
                 assert_eq!(dst, src);
-                (wire.len(), r, 0)
+                assert_eq!(wire, other);
+                (wire.len(), 0, 0, 0, 0)
             };
-            #[cfg(leaf)]
-            let (size, r, c) = {
+            #[cfg(not(base))]
+            let (size, c, q, p, s) = {
                 assert_eq!(wire.leaves.len(), 1);
-                let (dst, r) =
-                    run(|| ManifestRoot::decode(&md, black_box(&wire.root), &wire.leaves).unwrap());
-                assert!(dst.files().eq(files.iter()));
+                assert_eq!(wire.root, other.root);
+                assert_eq!(wire.leaves, other.leaves);
+                if j == 0 && std::env::var_os("DUMP").is_some() {
+                    std::fs::write(format!("{n}.root"), &wire.root).unwrap();
+                    std::fs::write(format!("{n}.leaf"), &wire.leaves[0]).unwrap();
+                }
                 let (again, c) = run(|| black_box(&src).encode().unwrap());
                 assert_eq!(again.root, wire.root);
                 assert_eq!(again.leaves, wire.leaves);
-                (wire.root.len() + wire.leaves[0].len(), r, c)
+                #[cfg(row)]
+                let (total, q) = run(|| {
+                    black_box(&dst)
+                        .files()
+                        .map(|f| f.byte_size as u128)
+                        .sum::<u128>()
+                });
+                #[cfg(col)]
+                let (total, q) = run(|| {
+                    black_box(&dst)
+                        .files()
+                        .map(|f| f.byte_size() as u128)
+                        .sum::<u128>()
+                });
+                let (part, p) = run(|| {
+                    black_box(&dst)
+                        .files_for_partition(1, black_box(&tags))
+                        .map(|f| f.to_owned())
+                        .collect::<Vec<DataFile>>()
+                });
+                let (all, s) = run(|| {
+                    black_box(&dst)
+                        .files()
+                        .map(|f| f.to_owned())
+                        .collect::<Vec<DataFile>>()
+                });
+                assert_eq!(total, sum);
+                assert_eq!(part, expected);
+                assert_eq!(all, files);
+                (wire.root.len() + wire.leaves[0].len(), c, q, p, s)
             };
             if j >= 4 {
-                println!("{n},{size},{w},{r},{c}");
+                println!("{n},{size},{b},{w},{both},{c},{r},{held},{q},{p},{s}");
             }
         }
     }
 }
 ```
 
-```sh
-set -eu
-cd target/querybrew/manifest39
-for v in base plain leaf; do
-  taskset -c 16 "./$v-mem" >"$v.mem"
-  : >"$v.time"
-done
-for v in base plain leaf leaf plain base; do taskset -c 16 "./$v-time" >>"$v.time"; done
-```
+</details>
