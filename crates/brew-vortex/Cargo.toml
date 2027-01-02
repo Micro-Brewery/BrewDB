@@ -14,6 +14,7 @@ workspace = true
 brew-common.workspace = true
 brew-runtime.workspace = true
 brew-vector.workspace = true
+fastlanes.workspace = true
 flatbuffers.workspace = true
 prost.workspace = true
 

@@ -26,6 +26,7 @@ todo = "warn"
 unimplemented = "warn"
 
 [workspace.dependencies]
+fastlanes = "=0.8.3"
 flatbuffers = "=25.12.19"
 prost = "0.14"
 # Layer 0

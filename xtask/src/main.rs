@@ -1,6 +1,7 @@
 //! BrewDB workspace engineering automation (`cargo xtask`).
 
 mod check_deps;
+mod vortex_bindings;
 
 use std::env;
 use std::process::ExitCode;
@@ -18,6 +19,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("vortex-bindings") => {
+            let check = match &args[1..] {
+                [] => false,
+                [flag] if flag == "--check" => true,
+                _ => {
+                    eprintln!("Usage: cargo xtask vortex-bindings [--check]");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match vortex_bindings::run(check) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Vortex binding generation failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("vortex-compat") => {
             if args.len() > 2 || args.get(1).is_some_and(|arg| arg != "--full") {
                 eprintln!("Usage: cargo xtask vortex-compat [--full]");
@@ -42,7 +60,7 @@ fn main() -> ExitCode {
         }
         Some("--help" | "-h" | "help") | None => {
             println!(
-                "BrewDB xtask\n\nUsage:\n  cargo xtask check-deps    Validate 23-member 5-layer DAG, 8 dependency guardrails, and feature isolation\n  cargo xtask vortex-compat [--full]    Cross-read Vortex fixtures and generated cases"
+                "BrewDB xtask\n\nUsage:\n  cargo xtask check-deps    Validate 23-member 5-layer DAG, 8 dependency guardrails, and feature isolation\n  cargo xtask vortex-compat [--full]    Cross-read Vortex fixtures and generated cases\n  cargo xtask vortex-bindings [--check]    Generate or check the pinned Vortex FlatBuffers bindings"
             );
             ExitCode::SUCCESS
         }

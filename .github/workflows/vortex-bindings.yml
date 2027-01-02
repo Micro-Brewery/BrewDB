@@ -1,0 +1,26 @@
+name: Vortex bindings
+on:
+  pull_request:
+    branches: [codex/brewdb-rewrite]
+    paths:
+      - 'crates/brew-vortex/flatbuffers/**'
+      - 'crates/brew-vortex/src/fb.rs'
+      - 'crates/brew-vortex/src/fb/**'
+      - 'xtask/**'
+      - '.github/workflows/vortex-bindings.yml'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify generated Rust bindings
+        run: |
+          curl -fsSL --retry 3 'https://github.com/google/flatbuffers/releases/download/v26.12.11/Linux.flatc.binary.clang++-18.zip' -o "$RUNNER_TEMP/flatc.zip"
+          echo "14a98a8c2b8979e99edbbe0878e3cd50a0bec05bba69ffdb71319612d669060a  $RUNNER_TEMP/flatc.zip" | sha256sum -c -
+          unzip -o "$RUNNER_TEMP/flatc.zip" flatc -d "$RUNNER_TEMP"
+          FLATC="$RUNNER_TEMP/flatc" cargo xtask vortex-bindings --check

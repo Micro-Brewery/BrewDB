@@ -94,6 +94,8 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 
 **兼容性验收**。[独立参考工程](../../../crates/brew-vortex/tests/reference/Cargo.toml) 固定 Vortex 0.99.0，显式启用 `core2026.08.3`，只验收上述支持子集。新增标准编码须同时覆盖实际编码命中和拒绝用例。升级参考版本时保留历史样例。
 
+- [整数编解码](../../../crates/brew-vortex/src/encoding/integer.rs) 复用官方 Vortex 0.99.0 使用的 `fastlanes 0.8.3`，按 1,024 项打包和解包。BrewDB 负责 FOR 基值、位宽选择、尾块、字节序、切片和向量构造。M2.4 再评估 Delta 和 `fsst-rs`，并审计 ALP、RLE 与字典编码的复用边界。
+- [官方 Schema](../../../crates/brew-vortex/flatbuffers/) 和生成的 Rust 绑定一起提交。升级时同步更新官方版本、Schema 和参考工程，使用 `flatc 26.12.11` 运行 `cargo xtask vortex-bindings`，再用 `cargo xtask vortex-bindings --check` 检查生成结果。可通过 `FLATC` 指定编译器。日常构建无需 flatc。
 - `cargo test --locked -p brew-vortex` 校验[夹具清单](../../../crates/brew-vortex/tests/fixtures/manifest.json)、CRC32、逻辑字段、物理编码树、元数据字节和两列 7 位 FastLanes 载荷，无需编译官方工程。
 - `cargo xtask vortex-compat` 在临时目录重新生成三份官方文件，逐字节核对固定夹具，双向读取 17 组固定种子的整数样例以及混合类型和可空数据。两端依据输入规则校验值。不同 Writer 可选择不同的合法布局。
 - `cargo xtask vortex-compat --full` 扩展至 80 组，覆盖 UInt32 的 1–31 位和 UInt64 的 1–63 位无补丁编码。参考工程使用其支持的工具链，已验证 Rust 1.98.1。产物保存在 `target/vxinterop/`。
