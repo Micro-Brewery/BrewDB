@@ -109,6 +109,12 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 - For an encoded image, `read_file` takes a leaf ordinal and original row. `files_for_partition` skips disjoint leaves and checks exact tags in candidates and the inline tail. Both verify the full checksum of every selected leaf. These operations check only the requested subset. Use full restore for global validation.
 - [Snapshot tests](../../../crates/brew-cellar/tests/data_file.rs) cover mask placement across batch boundaries, schema history and leaf sharing. The [benchmark](../../perf/8-manifest.md) separates building columns, encoding, restoring and materializing owned file descriptions.
 
+**M2.2d · Checkpoints.** The [checkpoint codec](../../../crates/brew-cellar/src/encoding/checkpoint.rs) encodes a pinned table version as a root and leaf bytes keyed by `LeafId`. A caller can list `LeafRef` values from the root to obtain UUIDv7, length and CRC32C before fetching leaves.
+
+- The CLLR v1 root (kind 4) contains the table ID (16 bytes), commit number, sequence high-water mark and generation (8 bytes each, little-endian), complete TableMetadata and ManifestRoot objects (each prefixed by a 4-byte little-endian length), then an unsigned varint count and UUIDv7 values in directory order (16 bytes each in network order). Lengths and checksums come from the kind 3 directory. Encoding fails if the whole root including its header exceeds 16 MiB. Each separate leaf retains its existing limit.
+- Assign an ID when a new leaf first participates in a checkpoint. Old snapshots, mask-only changes and restored leaves retain the ID. Reclustering creates new leaves with fresh IDs. Independent replays of the same history may yield different physical IDs. CRC32C detects accidental corruption. The publisher must still protect the authenticity and version of the root.
+- Recovery checks table, generation and references, resolves leaves by ID, verifies all physical rows and replays consecutive commits through the requested target. Table overrides use the caller's registered configuration baseline. [Replay tests](../../../crates/brew-cellar/tests/table_state.rs) compare logical state. This slice operates on bytes in memory. The catalog owns persistence, commit evidence, publication and file number reservations. Restoring an old version must never rewind reservations.
+
 **M2.4 · Data files.** The following alignment, statistics and encoding policies target large data files. Small in-memory files need no 4 KiB padding per column.
 
 1. **Two-level column-aligned granularity:**
@@ -214,7 +220,7 @@ V1 limits the complete object to 16 MiB, each collection to 65,536 entries and n
 <a id="manifest-root"></a>
 ### File numbers and manifest root
 
-M2.1b-1 implements [file identity and range allocation](../../../crates/brew-cellar/src/data_file.rs) and the [in-memory manifest](../../../crates/brew-cellar/src/manifest.rs). M2.2c-2 adds in-memory reads of encoded leaves. Catalog persistence, on-demand storage I/O, checkpoint codecs and PK reads belong to later slices.
+M2.1b-1 implements [file identity and range allocation](../../../crates/brew-cellar/src/data_file.rs) and the [in-memory manifest](../../../crates/brew-cellar/src/manifest.rs). M2.2c-2 adds in-memory reads of encoded leaves. M2.2d adds checkpoint encoding and recovery. Catalog persistence, on-demand storage I/O and PK reads belong to later slices.
 
 - **Allocation.** The Catalog stores each table’s greatest allocated number `h`, initially zero. `FileSeqRange::reserve` checks a positive `count` and addition overflow. The persistence callback advances the bound from `h` to `h + count` conditionally. Only after confirmed success may concurrent writers consume nonzero u64 values in `(h, h + count]` via `try_next()`. A range of 4096 is illustrative. Refresh and retry on conflict. Abandon ambiguous reservations because observing the new bound cannot prove ownership.
 - **Recovery.** Managed tables use a conditional Ledger transaction. Standalone tables use a lease-checked Head CAS. Reservation is independent of data transactions. Abort, snapshot rollback and generation changes must preserve the bound. Restart and takeover discard unused numbers and reserve anew. Fenced writers lose publication rights. Gaps and out-of-order commits are legal. Never recycle numbers. Fail on exhaustion.

@@ -175,6 +175,40 @@ impl TableState {
         self.clone()
     }
 
+    /// Validate the entire physical image, even rows hidden by removal masks.
+    pub(crate) fn from_checkpoint(
+        commit: CommitNumber,
+        seq_high_water: SequenceNumber,
+        generation_id: GenerationId,
+        metadata: TableMetadata,
+        manifest: ManifestRoot,
+    ) -> BrewResult<Self> {
+        let physical = manifest
+            .leaves
+            .iter()
+            .flat_map(|leaf| leaf.data.rows())
+            .chain(
+                manifest
+                    .inline
+                    .iter()
+                    .map(|file| crate::DataFileRef::inline(file)),
+            );
+        for file in physical {
+            if file.generation_id() != generation_id || file.max_seq() > seq_high_water {
+                return Err(BrewError::corruption(
+                    "file outside checkpoint generation or sequence range",
+                ));
+            }
+        }
+        Ok(Self {
+            commit,
+            seq_high_water,
+            generation_id,
+            metadata: Arc::new(metadata),
+            manifest: Arc::new(manifest),
+        })
+    }
+
     /// Explicitly repack the live manifest without changing the logical version.
     pub fn recluster(&self) -> BrewResult<Self> {
         Ok(Self {

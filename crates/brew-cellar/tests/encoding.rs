@@ -1,12 +1,15 @@
 //! Cellar table metadata wire compatibility, independent of the encoder.
 use brew_cellar::{
-    Column, ColumnId, PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder,
-    TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
+    Checkpoint, Column, ColumnId, CommitNumber, GenerationId, PartitionField, PartitionSpec,
+    PartitionTransform, SortField, SortOrder, TableId, TableMetadata, TableMetadataParts,
+    TableSchema, TableState, TtlSpec,
 };
 use brew_common::{
     ConfigMutability, ConfigOptions, ErrorKind, Field, LogicalType, StructField, TimeUnit,
     config_namespace,
 };
+
+use std::num::{NonZeroU64, NonZeroUsize};
 
 // One Int64 primary key, no TTL. Pin UUID byte order, all section lengths,
 // type codes and the Castagnoli checksum independently of the production codec.
@@ -70,6 +73,41 @@ fn edited(edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     }
     bytes[12..16].copy_from_slice(&(!crc).to_le_bytes());
     bytes
+}
+
+fn genesis(table: TableMetadata) -> TableState {
+    TableState::new(
+        table.into(),
+        GenerationId(NonZeroU64::MIN),
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn golden_genesis_checkpoint() {
+    let manifest = edited(|bytes| {
+        bytes.truncate(32);
+        bytes[4] = 3;
+        bytes.extend([1, 0]); // capacity, leaf count
+    });
+    let expected = edited(|bytes| {
+        bytes.truncate(32);
+        bytes[4] = 4;
+        bytes.extend([0; 16]); // commit and sequence high-water mark
+        bytes.extend(1u64.to_le_bytes());
+        for frame in [V1, &manifest] {
+            bytes.extend((frame.len() as u32).to_le_bytes());
+            bytes.extend(frame);
+        }
+        bytes.push(0); // UUID count
+    });
+    let state = genesis(TableMetadata::decode(V1).unwrap());
+    let cp = state.encode_checkpoint().unwrap();
+    assert_eq!(cp.root, expected);
+    assert!(cp.leaves.is_empty());
+    for end in 0..expected.len() {
+        assert!(Checkpoint::leaf_refs(&expected[..end]).is_err());
+    }
 }
 
 #[test]
@@ -295,6 +333,25 @@ fn schema_history_nested_types_and_registered_properties_round_trip() {
     let decoded = TableMetadata::decode_with_config(&bytes, &baseline).unwrap();
     assert_eq!(decoded, table);
     assert_eq!(decoded.encode().unwrap(), bytes);
+
+    let state = genesis(decoded);
+    let cp = state.encode_checkpoint().unwrap();
+    assert!(Checkpoint::leaf_refs(&cp.root).is_err());
+    assert!(
+        Checkpoint::leaf_refs_with_config(&cp.root, &baseline)
+            .unwrap()
+            .is_empty()
+    );
+    let restored = cp
+        .recover_with_config(
+            table.table_id(),
+            state.generation_id(),
+            CommitNumber::ZERO,
+            [],
+            &baseline,
+        )
+        .unwrap();
+    assert_eq!(restored.metadata(), &table);
 }
 
 #[test]
@@ -319,4 +376,14 @@ fn oversized_metadata_is_rejected_before_publication() {
     let mut parts = parts();
     parts.schemas[0].columns[0].field.name = "x".repeat(16 << 20);
     assert!(TableMetadata::try_new(parts).unwrap().encode().is_err());
+}
+
+#[test]
+fn checkpoint_rejects_oversized_combined_root() {
+    let mut p = parts();
+    p.schemas[0].columns[0].field.name = "x".repeat((16 << 20) - 160);
+    let state = genesis(TableMetadata::try_new(p).unwrap());
+    assert!(state.metadata().encode().is_ok());
+    assert!(state.manifest().encode().is_ok());
+    assert!(state.encode_checkpoint().is_err());
 }

@@ -131,6 +131,7 @@ impl ManifestLeaf {
             chunks,
             min,
             max,
+            id: Default::default(),
             encoded: Default::default(),
         })
     }
@@ -233,6 +234,7 @@ pub(super) fn decode(
         chunks,
         min,
         max,
+        id: Default::default(),
         encoded: Default::default(),
     })
 }

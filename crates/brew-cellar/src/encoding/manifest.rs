@@ -3,7 +3,7 @@
 use super::binary::{Decoder, Encoder, MAX_BYTES, MAX_ITEMS, crc32c};
 use super::{commit::COMPONENT_COST, manifest_leaf};
 use crate::DataFileRef;
-use crate::manifest::{Leaf, Partition, partition};
+use crate::manifest::{Leaf, LeafId, Partition, partition};
 use crate::manifest_leaf::{EncodedLeaf, ManifestLeaf};
 use crate::{DataFile, EncodedManifest, ManifestRoot, TableId, TableMetadata};
 use brew_common::{BrewError, BrewResult};
@@ -36,6 +36,33 @@ impl ManifestLeaf {
 }
 
 impl ManifestRoot {
+    /// Checkpoints assign IDs in directory order. Encoding a positional
+    /// manifest alone does not allocate IDs or change its wire image.
+    pub(crate) fn leaf_ids(&self) -> Vec<LeafId> {
+        self.leaves
+            .iter()
+            .map(|leaf| *leaf.data.id.get_or_init(LeafId::new_v7))
+            .collect()
+    }
+
+    /// Reattach the checkpoint's validated IDs to freshly decoded leaves
+    /// before any root or leaf can escape to another reader.
+    pub(crate) fn decode_with_ids(
+        metadata: &TableMetadata,
+        root: &[u8],
+        leaves: &[Arc<[u8]>],
+        ids: &[LeafId],
+    ) -> BrewResult<Self> {
+        if ids.len() != leaves.len() {
+            return Err(BrewError::corruption("manifest leaf ID count mismatch"));
+        }
+        let decoded = Self::decode(metadata, root, leaves)?;
+        for (leaf, &id) in decoded.leaves.iter().zip(ids) {
+            leaf.data.id.set(id).expect("freshly decoded leaf");
+        }
+        Ok(decoded)
+    }
+
     /// Encode a directory, reusing the immutable Vortex images of unchanged leaves.
     pub fn encode(&self) -> BrewResult<EncodedManifest> {
         if self.table_id.is_nil() {
@@ -218,6 +245,26 @@ struct Directory {
     inline: Vec<DataFile>,
 }
 
+/// Match the checkpoint ID list to the existing checked directory without
+/// opening the leaf objects or duplicating lengths and checksums on disk.
+pub(super) fn leaf_refs(
+    metadata: &TableMetadata,
+    root: &[u8],
+    ids: &[LeafId],
+) -> BrewResult<Vec<crate::LeafRef>> {
+    let directory = Directory::open(metadata, root, ids.len())?;
+    Ok(directory
+        .entries
+        .into_iter()
+        .zip(ids)
+        .map(|(entry, &id)| crate::LeafRef {
+            id,
+            length: entry.len as u64,
+            checksum: entry.checksum,
+        })
+        .collect())
+}
+
 impl Directory {
     fn open(metadata: &TableMetadata, root: &[u8], leaves: usize) -> BrewResult<Self> {
         let mut r = Decoder::object(root, ROOT)?;
@@ -350,6 +397,41 @@ mod tests {
         let mut w = Encoder::object(ROOT);
         w.bytes(&body);
         encoded.root = w.finish().unwrap();
+    }
+
+    #[test]
+    fn checkpoint_identity_follows_the_shared_leaf() -> BrewResult<()> {
+        let metadata = table();
+        let root = ManifestRoot::new(metadata.table_id(), NonZeroUsize::new(2).unwrap())
+            .with_changes(&metadata, (1..=6).map(file).collect(), &[])?;
+        let image = root.encode()?;
+        assert!(root.leaves.iter().all(|leaf| leaf.data.id.get().is_none()));
+        let masked = root.with_changes(&metadata, vec![], &[file(1).file_seq])?;
+        let ids = std::thread::scope(|scope| {
+            let task = scope.spawn(|| masked.leaf_ids());
+            let ids = root.leaf_ids();
+            assert_eq!(task.join().unwrap(), ids);
+            ids
+        });
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|id| id.version() == 7 && id.variant() == 2));
+        assert_eq!(root.encode()?.root, image.root);
+        let restore = |ids: &[LeafId]| {
+            ManifestRoot::decode_with_ids(&metadata, &image.root, &image.leaves, ids)
+        };
+        assert!(restore(&ids[..2]).is_err());
+        let restored = restore(&ids)?;
+        let shifted =
+            restored.with_changes(&metadata, vec![], &[file(1).file_seq, file(2).file_seq])?;
+        assert_eq!(shifted.leaf_ids(), ids[1..]);
+        assert!(
+            shifted
+                .recluster()?
+                .leaf_ids()
+                .iter()
+                .all(|id| !ids.contains(id))
+        );
+        Ok(())
     }
 
     #[test]
