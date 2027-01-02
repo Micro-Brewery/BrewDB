@@ -227,6 +227,25 @@ Writers use `apply_for_write` to check required writer features on both existing
 
 `checkpoint()` returns a `TableState` at the same commit, sharing the metadata and manifest root. Explicit `recluster()` repacks only the live file metadata. For valid histories, replay from genesis through n must equal a logical checkpoint at k followed by commits k+1 through n (I8). Compare live metadata by file number independent of leaf boundaries, entry order and mask layout. Standalone suffixes come from listed batches and the Head window. The next section covers future durable storage.
 
+#### Commit v1 encoding
+
+M2.2b encodes one table commit as a `CLLR` object of kind 2. The same 16-byte header, checksum, UUID byte order and little-endian fixed integers apply as for TableMetadata. The 52-byte body prefix holds the table UUID, commit number (u64), Cellar transaction UUID, sequence high-water mark (i64) and action count (u32). All commits participating in the same multi-table transaction share one UUID. The catalog owns the atomic decision.
+
+Every action starts with kind (u16), version (u8, 1), flags (u8) and payload byte length (u32). Preserve action and file order. Reject unknown kinds, versions, reserved flags and trailing bytes. Length framing cannot make an unknown operation safe to skip.
+
+| Kind | Action | Payload |
+| --- | --- | --- |
+| 1 | SetMetadata | One complete TableMetadata object, including its checksum. Use `Commit::decode_with_config` to restore registered table properties. |
+| 2 | AddFiles | One added group |
+| 3 | RemoveFiles | One removed group |
+| 4 | ReplaceFiles | One removed group followed by one added group. Keep each replacement in its own action. |
+
+Each group starts with a nonzero count. Within groups, integers use shortest-form unsigned LEB128. Counts, lengths and schema, partition spec and sort order IDs use u32. Other file values use u64. A removed group contains only file numbers after its count. An added group writes any shared tuple and shared partition, then one row per file. Each row contains file number, row count, byte size, minimum and maximum sequence, then any unshared tuple and partition. The tuple contains generation, schema, partition spec and sort order IDs. A partition starts with its field count. Each value uses length plus one and the raw bytes. Zero denotes NULL and one denotes a present empty value.
+
+The flag choice is canonical. Flags apply only to groups of at least two files. Bits 0 and 1 select delta coding for strictly increasing removed and added numbers respectively. The first number is absolute. Subsequent positive deltas must fit without wrapping. Unordered groups retain absolute numbers. Bits 2 and 3 independently move identical tuples and identical partitions to the added group header. Single-file groups omit all optimizations.
+
+The object limit is 16 MiB. A commit allows up to 65,536 actions and 65,536 file references in total, counting both sides of each replacement. Expanded partitions have a separate 16 MiB budget across actions, counting 24 bytes per component plus its data for every file even when shared on disk. This bounds expansion before cloning shared values. Decoding cannot establish which input files were live or what bounds they carried. [Replay tests](../../../crates/brew-cellar/tests/table_state.rs) check these transitions against the original state after decoding.
+
 ### 3.2 Manifest checkpoints and recovery
 
 1. **Deltas.** Committed Actions describe additions, removals and replacements directly. Standalone tables replay §3.1 and log small commits between checkpoints. BrewCatalog publishes the same logical state in Ledger for managed tables without a second object log.

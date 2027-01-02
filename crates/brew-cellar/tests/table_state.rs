@@ -155,9 +155,11 @@ fn replacement_checks_each_input_group_independently() {
         removed: vec![id(input)],
         added: vec![file(output, seq)],
     };
-    // Swapping two groups preserves global extrema but changes both groups.
+    // Only the state knows the input bounds. Replay must reject swapped
+    // outputs even though the global extrema survive the round trip.
+    let swapped = commit(&state, 2, 9, vec![replace(1, 3, 9), replace(2, 4, 4)]);
     for bad in [
-        commit(&state, 2, 9, vec![replace(1, 3, 9), replace(2, 4, 4)]),
+        Commit::decode(&swapped.encode().unwrap()).unwrap(),
         commit(&state, 2, 10, vec![replace(1, 3, 4)]),
         commit(&state, 2, 9, vec![replace(2, 4, 9), replace(2, 5, 9)]),
         commit(&state, 2, 9, vec![replace(3, 4, 4)]),
@@ -176,13 +178,9 @@ fn replacement_checks_each_input_group_independently() {
     ] {
         assert!(state.apply(&bad).is_err());
     }
+    let valid = commit(&state, 2, 9, vec![replace(1, 3, 4), replace(2, 4, 9)]);
     let next = state
-        .apply(&commit(
-            &state,
-            2,
-            9,
-            vec![replace(1, 3, 4), replace(2, 4, 9)],
-        ))
+        .apply(&Commit::decode(&valid.encode().unwrap()).unwrap())
         .unwrap();
     assert_state(&next, 2, 9, &[file(3, 4), file(4, 9)]);
 }
@@ -214,6 +212,8 @@ fn schema_transition_keeps_history_and_replay_ignores_writer_only_features() {
         vec![set(parts.clone()), Action::AddFiles(vec![added.clone()])],
     );
     let evolved = state.apply_for_write(&change).unwrap();
+    let change = Commit::decode(&change.encode().unwrap()).unwrap();
+    assert_eq!(state.apply(&change).unwrap().metadata(), evolved.metadata());
     assert_eq!(state.metadata().current_schema().id, 1);
     assert_eq!(evolved.metadata().current_schema().id, 2);
     assert_state(&evolved, 2, 2, &[file(1, 1), added]);
@@ -292,7 +292,11 @@ fn full_replay_matches_checkpoints_and_a_flat_model_for_100k_commits() {
         model.sort_unstable_by_key(|f| f.file_seq);
         let next = commit(&start, n, seq, vec![action]);
         state = state.apply_for_write(&next).unwrap();
-        history.push(next);
+        // The live state sees the original. Both replay paths see only
+        // decoded commits, including those before a manifest recluster.
+        let decoded = Commit::decode(&next.encode().unwrap()).unwrap();
+        assert_eq!(decoded, next);
+        history.push(decoded);
         assert_state(&state, n, seq, &model);
         if n % 4093 == 0 || n == 100_000 {
             let floor = saved.commit().get();
