@@ -1,19 +1,11 @@
-//! Pure logical result/projection schema metadata ([`Field`] and [`Schema`]).
+//! Shared logical fields, result schemas and stable table columns.
 //!
-//! Follows the DuckDB / Velox Route B separation between logical metadata and
-//! hot-path execution batches:
-//! - [`Schema`] lives in `brew-common` as lightweight, cross-layer logical metadata
-//!   shared across planners, query results, wire protocols (`brew-tap` / `brew-pgwire`),
-//!   and boundary validation (`Chunk::validate_against(&brew_common::Schema)`).
-//! - **No table-level `ColumnId` and no global column-name uniqueness**: SQL query
-//!   outputs routinely produce duplicate names (`SELECT e.id, m.id`, `SELECT a, a`)
-//!   and expression-derived columns without any underlying table `ColumnId`.
-//! - Table-level physical/catalog metadata (table-unique `ColumnId`, table-unique
-//!   column names, defaults, primary keys, and constraints) belongs to `brew-catalog`
-//!   and `brew-cellar` (`TableDefinition` / `TableSchema`).
-//! - Hot-path `brew-vector::Chunk` intentionally does **not** carry a `Schema` field.
+//! A [`Schema`] holds only [`Field`] values. Query projections may repeat names
+//! or introduce expressions with no underlying table column. A [`Column`]
+//! pairs a field with an identity scoped to one table. Owners of table
+//! definitions enforce uniqueness, manage ID allocation and store constraints.
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use crate::error::BrewError;
 use crate::types::LogicalType;
@@ -65,6 +57,74 @@ impl fmt::Display for Field {
             write!(f, "{}: {} NOT NULL", self.name, self.logical_type)
         }
     }
+}
+
+/// Stable identifier within one table. Zero is reserved as a sentinel.
+///
+/// Renaming or reordering preserves the ID. Dropped IDs cannot be reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct ColumnId(u32);
+
+impl ColumnId {
+    /// Zero sentinel column identifier.
+    pub const ZERO: Self = Self(0);
+    /// Maximum representable column identifier.
+    pub const MAX: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn next_checked(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    pub const fn checked_add(self, rhs: u32) -> Option<Self> {
+        match self.0.checked_add(rhs) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn checked_sub(self, rhs: u32) -> Option<Self> {
+        match self.0.checked_sub(rhs) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for ColumnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for ColumnId {
+    type Err = BrewError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse::<u32>()
+            .map(Self)
+            .map_err(|e| BrewError::invalid_input(format!("invalid ColumnId `{s}`: {e}")))
+    }
+}
+
+/// A field with a stable table-local identity across schema versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub id: ColumnId,
+    pub field: Field,
 }
 
 /// Ordered sequence of logical [`Field`] descriptors.

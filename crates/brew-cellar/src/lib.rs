@@ -22,7 +22,7 @@ pub use manifest::{EncodedManifest, LeafId, ManifestRoot};
 pub use snapshot::{CommitPinGuard, Snapshot, SnapshotSet};
 pub use table::Table;
 pub use table_metadata::{
-    Column, ColumnId, PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder,
-    TableFeatures, TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
+    PartitionField, PartitionSpec, PartitionTransform, SortField, SortOrder, TableFeatures,
+    TableId, TableMetadata, TableMetadataParts, TableSchema, TtlSpec,
 };
 pub use table_state::TableState;

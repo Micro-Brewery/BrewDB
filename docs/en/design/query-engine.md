@@ -78,14 +78,14 @@ The Binder consumes the AST inside the current transaction's confirmed read view
 1. **Three-level name resolution and `search_path`:** Delegates to `brew-catalog::NameResolver`, strictly following [ledger-txn.md](ledger-txn.md) Section 9 and L1 rules—unqualified names search `temp` → `search_path` → current DB default schema → `system` views; two-part names `x.t` raise `ErrorKind::Binding` ambiguity immediately whenever `x` matches both a database and a schema, requiring a three-part name; records a `ResolutionFingerprint` for prepared-statement shadowing and temp-table invalidation.
 2. **Strong binding via `RelationId` and `ColumnId`:**
    - Every occurrence of a table scan, derived table, CTE reference, or subquery receives a statement-unique `RelationId(u32)`;
-   - Physical table columns bind directly to stable **`ColumnId(u32)`** values in Cellar's immutable versioned `TableDefinition` (`brew-expr::ColumnRef::Bound { relation, column }`), making renames/reorders transparent and eliminating self-join ambiguity (e.g., `employees e JOIN employees m`) by construction;
+   - Physical table columns bind directly to stable **`ColumnId(u32)`** values in the SQL catalog's immutable versioned `TableEntry` (`brew-expr::ColumnRef::Bound { relation, column }`), making renames/reorders transparent and eliminating self-join ambiguity (e.g., `employees e JOIN employees m`) by construction;
    - Physical slot indices `ColumnRef::Input(usize)` are strictly forbidden during logical planning; binding concludes with `ExprArena::validate_logical()`.
 3. **Unified `system` Catalog function lookup and deterministic overload resolution:**
-   - The Binder queries the `system` Catalog's function `CatalogSet` (scalar/aggregate/dedicated window share one namespace; table functions occupy a separate namespace) to retrieve candidate `FunctionDescriptor`s;
+   - The Binder queries the `system` Catalog's function `CatalogNamespace` (scalar/aggregate/dedicated window share one namespace; table functions occupy a separate namespace) to retrieve candidate `FunctionDescriptor`s;
    - Selects the unique lowest-cost overload strictly via `brew-common`'s unified type-promotion cost model (exact match < lossless widening < controlled implicit cast) and inserts explicit `ExprNode::Cast` nodes; registration order never affects outcomes, and missing or tied candidates fail deterministically with `ErrorKind::Binding` / `ErrorKind::Type`;
    - Aggregate functions invoked with `OVER (...)` reuse the exact same `AggregateFunction` definition; dedicated window functions (`rank`, `dense_rank`, `row_number`, `lag`, `lead`, etc.) are rejected outside `OVER`; table functions invoke `bind()` at bind time to lock down exact output `Schema` and immutable `BoundTableFunction` metadata.
 4. **Three-level prepared-statement invalidation:**
-   - Before execution, verifies bound `(TableId, schema_version)` pairs and `ResolutionFingerprint`;
+   - Before execution, verifies bound `(ObjectId, entry_version)` pairs and `ResolutionFingerprint`;
    - Correctness invalidation triggers rebinding: execution continues transparently if parameter and output contracts are unchanged, otherwise errors requiring client re-prepare;
    - Cost/selectivity drift with valid bindings permits parameter-sensitive re-optimization directly from the cached bound logical plan without reparsing.
 
@@ -96,7 +96,7 @@ The Binder consumes the AST inside the current transaction's confirmed read view
 ```rust
 #[derive(Debug, Clone)]
 pub enum LogicalPlan {
-    TableScan(LogicalTableScan),       // TableId, schema_version, projected ColumnIds, pushed_filters
+    TableScan(LogicalTableScan),       // ObjectId, entry_version, projected ColumnIds, pushed_filters
     TableFuncScan(LogicalTableFunc),   // built-in generators / system virtual tables / brew-formats sources
     Values(LogicalValues),
     Filter { input: Box<LogicalPlan>, predicate: ExprId },
@@ -396,7 +396,7 @@ Multi-reference CTEs and shared `DelimJoin` outer inputs materialize through a s
 
 ### 6.1 Unified Write Operator Pipeline (SQL DML, Batch Streams, and `REWRITE`)
 
-All data mutations execute via `brew-exec` write operators on `brew-pipeline`, sharing identical target binding, type casting, NOT NULL / CHECK / primary-key uniqueness validation, default-value population (using `TableDefinition.write_default`, never `initial_default`), and conflict handling:
+All data mutations execute via `brew-exec` write operators on `brew-pipeline`, sharing identical target binding, type casting, NOT NULL / CHECK / primary-key uniqueness validation, default-value population (using `TableEntry.write_default`, never `initial_default`), and conflict handling:
 
 | Statement / Entry Point | Execution Topology and Key Semantics |
 | --- | --- |

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SQL namespaces, CatalogSet, versioned TableDefinition, dependency tracking, and DDL commit participant"
+description = "SQL catalog entries, namespaces, dependencies and transactional DDL contracts"
 
 [lints]
 workspace = true

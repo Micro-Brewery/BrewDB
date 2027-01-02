@@ -143,7 +143,7 @@ pub struct SessionState {
     pub protocol: ProtocolKind,                    // BrewTapV1 | PgWireV3
     pub principal: AuthenticatedPrincipal,         // UserId, username, auth_method, peer_addr, authz_snapshot
     pub current_db: DatabaseId,
-    pub search_path: Vec<(DatabaseId, SchemaId)>,  // First entry sets default DB/Schema & unqualified CREATE TABLE target
+    pub search_path: Vec<(DatabaseId, ObjectId)>,  // First entry sets default DB/Schema & unqualified CREATE TABLE target
     pub temp_catalog: TempCatalog,                 // Session-private temp tables; dropped on close, never persisted
     pub settings: SessionConfigOverrides,          // Session overrides (view_lag_ms, query_timeout_ms, profile_mode, etc.)
     pub txn_ctx: TransactionContext,               // brew-txn: Idle | InTransaction | Failed
@@ -359,10 +359,10 @@ Following L1 ([architecture.md](../arch/architecture.md) Sections 1 & 7), `brew-
 pub enum AuthzObject {
     System,
     Database(DatabaseId),
-    Schema(DatabaseId, SchemaId),
-    Table(DatabaseId, SchemaId, TableId),
-    Column(DatabaseId, SchemaId, TableId, ColumnId),
-    Function { db_id: DatabaseId, schema_id: SchemaId, name: String },
+    Schema(DatabaseId, ObjectId),
+    Table(DatabaseId, ObjectId, ObjectId),
+    Column(DatabaseId, ObjectId, ObjectId, ColumnId),
+    Function { db_id: DatabaseId, schema_id: ObjectId, name: String },
     Query { owner_id: UserId, query_id: QueryId },
 }
 

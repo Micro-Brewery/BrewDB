@@ -594,7 +594,7 @@ pub fn record(kernel: KernelKind, left: FormTag, right: FormTag) {
 
 Strictly following [architecture.md](../arch/architecture.md) Section 2 and [workspace.md](workspace.md):
 
-- **Single authoritative index:** At Engine startup, `brew_functions::register_builtins(system_catalog)` registers all built-in scalar, aggregate, dedicated window, and table functions once into the reserved `system` database's Catalog (scalar, aggregate, and dedicated window functions share one `CatalogSet` namespace; table functions occupy their own `CatalogSet` namespace). **No separate `FunctionRegistry` exists.**
+- **Single authoritative index:** At Engine startup, `brew_functions::register_builtins(system_catalog)` registers all built-in scalar, aggregate, dedicated window, and table functions once into the reserved `system` database's Catalog (scalar, aggregate, and dedicated window functions share one `CatalogNamespace` namespace; table functions occupy their own `CatalogNamespace` namespace). **No separate `FunctionRegistry` exists.**
 - **Runtime immutability and zero-copy sharing:** Built-in entries remain immutable for the lifetime of the Engine with no Ledger persistence required; all sessions and attached databases share them via the `system` Catalog without copying on `ATTACH`.
 - **Prepared-statement optimization:** Because built-in definitions never mutate at runtime, prepared statements skip definition-version checks for built-ins (while still verifying search-path and shadowing dependencies).
 

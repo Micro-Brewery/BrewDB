@@ -178,7 +178,7 @@ Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
 M2.1a 实现 [表定义](../../../crates/brew-cellar/src/table_metadata.rs) 与 [文件条目](../../../crates/brew-cellar/src/data_file.rs)。下文的回放、版本保护、文件统计和持久化布局属于后续阶段。
 
 - `TableMetadata` 按稳定的 `TableId` 描述一版表定义。Catalog 维护命名空间和名称映射。运行时对象使用 `Table` 这个名称，负责后续读写操作。
-- `TableMetadata::try_new` 校验一份完整的 `TableMetadataParts`。表内 Schema 版本号使用递增的 `u32`，与 SQL 命名空间的 `SchemaId` 分开。当前版本排在最后，主键列必须在各版本中存在且非空。类型演进先允许无损整数扩宽、`Float32` 到 `Float64` 及同类无损 Decimal 扩宽。时间和嵌套类型须保持一致。TTL 必须引用当前非空时间戳列，保留毫秒数必须为正。
+- `TableMetadata::try_new` 校验一份完整的 `TableMetadataParts`。表内 Schema 版本号使用递增的 `u32`，与 SQL 命名空间的 `ObjectId` 分开。当前版本排在最后，主键列必须在各版本中存在且非空。类型演进先允许无损整数扩宽、`Float32` 到 `Float64` 及同类无损 Decimal 扩宽。时间和嵌套类型须保持一致。TTL 必须引用当前非空时间戳列，保留毫秒数必须为正。
 - `TableSchema` 给每个逻辑 `Field` 配上表内稳定的 `ColumnId`。表内 Schema、分区规则和排序规则各有独立的版本号。读取旧文件时，按文件记录的版本解析，切换默认规则只影响新写入。保留历史定义，清理策略留到能证明所有引用已释放时再制定。
 - `DataFile` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
 - `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。

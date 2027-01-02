@@ -1,9 +1,11 @@
 //! Commit wire fixtures and structural checks independent of table state.
 use brew_cellar::{
-    Action, Column, ColumnId, Commit, CommitNumber, DataFile, FileSeq, GenerationId, PartitionSpec,
-    SequenceNumber, SortOrder, TableId, TableMetadata, TableMetadataParts, TableSchema, TxnId,
+    Action, Commit, CommitNumber, DataFile, FileSeq, GenerationId, PartitionSpec, SequenceNumber,
+    SortOrder, TableId, TableMetadata, TableMetadataParts, TableSchema, TxnId,
 };
-use brew_common::{ConfigMutability, ConfigOptions, Field, LogicalType, config_namespace};
+use brew_common::{
+    Column, ColumnId, ConfigMutability, ConfigOptions, Field, LogicalType, config_namespace,
+};
 use std::{num::NonZeroU64, sync::Arc};
 
 const TABLE: TableId = TableId::from_u128(0x0123_4567_89ab_7cde_8fab_0123_4567_89ab);

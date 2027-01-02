@@ -486,13 +486,31 @@ sequenceDiagram
    - **方案 B（Eager Coalesce & Stamp-at-Commit）**：窗口仅维护受影响键集与最新插入行（本地读叠于已提交态之上），待 CAS 成功后一次性盖入最终 `seq` 戳（当压测显示大窗口 Buffer Shift 耗时接近一次远端重试 RTT 时启用）。
 4. **防饥饿退避与 Group Commit**：多写者共享单 Head 时必须结合**随机退避（Randomized Backoff）**与 **Group Commit**，防止无退避下的极端尾延迟与活锁饥饿。
 
+<a id="sql-catalog"></a>
+
 ## 9. `brew-catalog` 命名空间、依赖与 DDL 原子发布
 
-托管模式下，`brew-catalog` 将 SQL 名称、对象身份、依赖和对应 Cellar 元数据统一持久化到 Ledger。独立模式的 Name Registry 只负责其自身目录。
+### M2.2e · 逻辑目录
 
-1. **`CatalogSet` 分组与稳定 `UUIDv7`**：同 Schema 内按“表与视图 / 标量·聚合·专用窗口函数 / 表函数 / 索引 / 序列 / 类型”六组隔离冲突；删除后同名重建必铸新 `UUIDv7`，绝不凭名称继承旧依赖。
+[目录对象](../../../crates/brew-catalog/src/entry.rs)以库为边界。`DatabaseEntry` 保存注册名、`DatabaseId`、注册版本、引擎名和属性。引擎在打开时验证配置。卸载释放运行时实例，保留持久注册。删除重建必须获得新 ID。库内 Schema、表、视图使用 `CatalogEntry` 保存 `ObjectId`、名称和定义版本。版本从 1 开始，替换或改名保持身份并递增一次。禁止版本回绕。Ledger Revision、SQL 定义版本、Cellar 表提交号和表内 Schema 号分别演进。
+
+原生托管表的 `ObjectId` 和 Cellar `TableId` 使用同一 UUIDv7 的字节。加载时从固定版本的 `TableMetadata` 派生 `TableEntry` 的列与主键。双方共享 [Column 和 ColumnId](../../../crates/brew-common/src/schema.rs)，Cellar 维护历史和分配上界。列改名和调序保留身份，删后重建必须用新列号。普通写入和文件重组不改变 SQL 定义版本。运行时共享不可变条目，提交可见性由事务决定。SQL 写入默认值以后按列 ID 绑定，历史文件缺列由 Cellar 的初始默认值补齐。
+
+[Catalog](../../../crates/brew-catalog/src/catalog.rs) 继承 `TransactionManager`。调用方先向 `TransactionContext` 声明访问模式，再将同一库的事务句柄传给目录方法。接口接收已解析的单个名称分量，保留原始拼写，按 ASCII 小写键查找。点号在分量内是普通字符。Cellar 允许按原始拼写区分的列名若在 SQL 中冲突，则拒绝映射。Schema 在库内唯一，表和视图共享 Schema 内的名称域。单次 `get_relation` 同时覆盖表和视图。替换校验原绑定、ID、类型、父级和版本。改名需要目标空闲。当前仅允许改名或删除空 Schema。
+
+`ViewEntry` 保存 SQL 文本与去重的库内关系 ID。创建和替换检查缺失引用和依赖环，删除被引用对象前先移除依赖。改名不改变依赖 ID。绑定器后续重绑定时须核实身份，无法确认时拒绝执行，禁止将同名新对象当作旧依赖。M2.2e 的[契约测试](../../../crates/brew-catalog/tests/catalog.rs)使用进程内事务夹具，覆盖读己之写、回滚、旧读者及竞争提交。该夹具仅用于验证接口语义。
+
+### M2.2f · 托管接入
+
+同一个 `Arc<BrewCatalog>` 实现 SQL `Catalog`、存储 `CellarCatalog` 和库级 `TransactionManager`。Engine 将同一实例按调用方需要转换为不同的 trait 对象。其他 SQL 目录无需实现 Cellar 接口。独立模式下 Name Registry 仅管理自身目录。
+
+SQL DDL 在已登记事务中暂存目录、依赖和 Cellar 变更。禁止在外层事务中调用会独立发布的 Cellar 方法。直接 Cellar 写入与 SQL 写入复用底层条件校验与提交路径。单个键的多次修改先合并，保留原始读依赖和版本条件，最终向 Ledger 暂存一次。库内提交同时发布目录和表变更。提交结果未知时按原事务身份查决议。该设计不承诺跨表数据快照隔离。
+
+### 后续名称解析与发布规则
+
+1. **`CatalogNamespace` 分组与稳定 `UUIDv7`**：同 Schema 内按“表与视图 / 标量·聚合·专用窗口函数 / 表函数 / 索引 / 序列 / 类型”六组隔离冲突；删除后同名重建必铸新 `UUIDv7`，绝不凭名称继承旧依赖。
 2. **三级名称与 `search_path` 解析**：一段名依次查会话 `temp` → `search_path` → 当前库默认 Schema → `system` 视图（未限定 `CREATE TABLE` 永落 `search_path[0]`）；二段名 `x.orders` 严格执行库名/Schema 名歧义检测（同时匹配二者即立即报 `ErrorKind::Binding` 要求三段名）；三段名精确直达目标。
-3. **对象依赖与预备语句失效（`ResolutionFingerprint`）**：反向依赖由 Ledger 持久化，破坏性 DDL 须在同一事务中原子校验或级联处理；预备语句每次执行前校验已绑定 `(TableId, schema_version)` 及所有一/二段名解析指纹，遇路径变更或同名临时表遮蔽立即重绑定。
+3. **对象依赖与预备语句失效（`ResolutionFingerprint`）**：反向依赖由 Ledger 持久化，破坏性 DDL 须在同一事务中原子校验或级联处理；预备语句每次执行前校验已绑定 `(ObjectId, entry_version)` 及所有一/二段名解析指纹，遇路径变更或同名临时表遮蔽立即重绑定。
 4. **DDL 原子发布**。托管模式用同一个 Ledger 事务校验名称占用、预期对象身份和表版本，原子发布 SQL 目录及 Cellar 状态。独立模式按前述 Registry、表日志及跨表 2PC 协议发布。
 
 ## 10. 协议不变量（I1–I16）与模型检验 / 故障注入验收

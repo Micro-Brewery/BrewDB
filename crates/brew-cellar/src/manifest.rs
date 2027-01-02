@@ -250,10 +250,10 @@ impl ManifestRoot {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        Column, ColumnId, GenerationId, PartitionField, PartitionSpec, PartitionTransform,
-        SequenceNumber, SortOrder, TableMetadataParts, TableSchema,
+        GenerationId, PartitionField, PartitionSpec, PartitionTransform, SequenceNumber, SortOrder,
+        TableMetadataParts, TableSchema,
     };
-    use brew_common::{Field, LogicalType};
+    use brew_common::{Column, ColumnId, Field, LogicalType};
     use std::num::NonZeroU64;
 
     pub(crate) fn table() -> TableMetadata {

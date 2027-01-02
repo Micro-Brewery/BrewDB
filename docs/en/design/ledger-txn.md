@@ -486,13 +486,31 @@ Background compaction, bake, and cold promotion lease deterministic file sets (w
    - **Option B (Eager Coalesce & Stamp-at-Commit):** Track affected keys and latest inserted rows in the buffer overlaid on committed state and stamp final `seq`s once after CAS succeeds (adopted if benchmarks show large-window shift cost rivals a remote retry RTT).
 4. **Randomized backoff and Group Commit:** Concurrent writers sharing a Head must combine **randomized backoff** with **Group Commit** to prevent starvation and extreme tail latency under contention.
 
+<a id="sql-catalog"></a>
+
 ## 9. `brew-catalog` namespaces, dependencies, and atomic DDL
 
-In managed mode, `brew-catalog` persists SQL names, identities, dependencies and associated Cellar metadata together in Ledger. The standalone registry owns its own directory only.
+### M2.2e · Logical catalog
 
-1. **`CatalogSet` groups and stable `UUIDv7` IDs:** Six mutually isolated namespace groups per schema (tables/views, scalar/aggregate/window functions, table functions, indexes, sequences, types). Dropping and recreating any object by name mints a fresh `UUIDv7`, preventing stale dependencies from rebinding by name.
+[Entries](../../../crates/brew-catalog/src/entry.rs) belong to one database. A `DatabaseEntry` records the registration name, `DatabaseId`, version, engine and properties. The engine validates configuration at open. Detach releases the runtime instance and preserves registration. Recreation requires a new ID. Schemas, tables and views share a `CatalogEntry` with an `ObjectId`, name and definition version. Versions start at one. Replacement and rename preserve identity and advance one version without wrapping. Ledger revision, SQL definition version, Cellar commit number and table schema ID advance independently.
+
+A managed native table uses identical UUIDv7 bytes for its SQL `ObjectId` and Cellar `TableId`. Derive the columns and primary key of a `TableEntry` from pinned `TableMetadata`. Both domains share [Column and ColumnId](../../../crates/brew-common/src/schema.rs). Cellar owns history and the allocation bound. Rename and reorder preserve column IDs. Recreation needs a fresh column ID. Ordinary writes and file rewrites leave the SQL definition version unchanged. Immutable entries can be shared while transactions determine visibility. Future SQL write defaults bind by column ID. Cellar supplies initial defaults for missing historical columns.
+
+[Catalog](../../../crates/brew-catalog/src/catalog.rs) extends `TransactionManager`. The caller declares access through `TransactionContext` and passes the enlisted database transaction to catalog operations. Each resolved component preserves its spelling and uses ASCII lowercase for lookup. Embedded dots are literal. Reject a Cellar projection if distinct literal column names collide under SQL lookup. Schema names are unique per database. Tables and views share one namespace per schema and a single `get_relation` lookup. Replacement checks the binding, ID, kind, parent and version. Rename requires a vacant destination. Only empty schemas may be renamed or dropped in this slice.
+
+A `ViewEntry` stores SQL text and deduplicated database-local relation IDs. Creation and replacement check for missing references and cycles. Remove dependents before dropping their targets. Rename preserves dependency IDs. A future binder must verify those identities on rebind and fail if it cannot confirm them, even if the original name exists again. The [contract tests](../../../crates/brew-catalog/tests/catalog.rs) use an in-process transaction fixture for read-your-writes, rollback, old readers and competing commits. The fixture only exercises interface semantics.
+
+### M2.2f · Managed integration
+
+One `Arc<BrewCatalog>` supplies SQL `Catalog`, storage `CellarCatalog` and database `TransactionManager` interfaces. The engine coerces the same instance to the trait object each caller needs. Other SQL catalogs need no Cellar interface. The standalone name registry manages only its own directory.
+
+SQL DDL stages directory, dependency and Cellar changes in the enlisted transaction. Never invoke an independently publishing Cellar method inside this transaction. Both entry points share the underlying validation and commit path. Coalesce multiple edits per key into one Ledger operation while preserving original read dependencies and revision conditions. Publish directory and table changes together. Resolve unknown outcomes under the original transaction identity. This design makes no cross-table data snapshot guarantee.
+
+### Subsequent name resolution and publication rules
+
+1. **`CatalogNamespace` groups and stable `UUIDv7` IDs:** Six mutually isolated namespace groups per schema (tables/views, scalar/aggregate/window functions, table functions, indexes, sequences, types). Dropping and recreating any object by name mints a fresh `UUIDv7`, preventing stale dependencies from rebinding by name.
 2. **Three-level resolution and `search_path`:** Unqualified names check session `temp` → `search_path` → current DB default schema → `system` views (unqualified `CREATE TABLE` always targets `search_path[0]`). Two-part `x.orders` enforces strict ambiguity checking (if `x` matches both an attached DB and a schema, immediately fail with `ErrorKind::Binding` requiring a 3-part name). Three-part names bypass `temp` and `search_path`.
-3. **Dependencies and prepared-statement invalidation (`ResolutionFingerprint`):** Reverse dependencies persist in Ledger so destructive DDL validates or cascades atomically. Before executing a cached prepared statement, the session checks both bound `(TableId, schema_version)` and the resolution fingerprint of every 1-part/2-part reference, rebinding immediately upon `search_path` changes or temporary-table shadowing.
+3. **Dependencies and prepared-statement invalidation (`ResolutionFingerprint`):** Reverse dependencies persist in Ledger so destructive DDL validates or cascades atomically. Before executing a cached prepared statement, the session checks both bound `(ObjectId, entry_version)` and the resolution fingerprint of every 1-part/2-part reference, rebinding immediately upon `search_path` changes or temporary-table shadowing.
 4. **Atomic DDL.** Managed publication checks name availability, expected object identities and table versions in one Ledger transaction that publishes both SQL catalog and Cellar changes. Standalone publication uses the registry, table logs and cross-table 2PC described above.
 
 ## 10. Protocol invariants (I1–I16) and model-checking / fault-injection verification

@@ -114,6 +114,8 @@ CSV fields are entries, encoded bytes, build, first encode, combined write, cach
 <details>
 <summary>Benchmark driver</summary>
 
+The imports below target the measured revisions. From M2.2e onward, also import `Column` and `ColumnId` from `brew_common`.
+
 ```rust
 #![allow(unused)]
 use brew_cellar::*;

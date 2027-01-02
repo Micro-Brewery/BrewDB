@@ -1,9 +1,9 @@
 use brew_cellar::{
-    Column, ColumnId, DataFile, FileSeq, FileSeqRange, GenerationId, PartitionField, PartitionSpec,
+    DataFile, FileSeq, FileSeqRange, GenerationId, PartitionField, PartitionSpec,
     PartitionTransform, SequenceNumber, SortField, SortOrder, TableId, TableMetadata,
     TableMetadataParts, TableSchema,
 };
-use brew_common::{BrewError, Field, LogicalType};
+use brew_common::{BrewError, Column, ColumnId, Field, LogicalType};
 use std::num::NonZeroU64;
 
 fn table() -> TableMetadata {
