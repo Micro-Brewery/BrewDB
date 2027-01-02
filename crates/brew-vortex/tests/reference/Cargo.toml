@@ -1,0 +1,10 @@
+[workspace]
+[package]
+name = "interop"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+vortex = { version = "=0.99.0", features = ["tokio"] }
+tokio = { version = "1", features = ["full"] }
+[profile.dev]
+debug = 0

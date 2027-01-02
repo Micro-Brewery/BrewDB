@@ -74,34 +74,40 @@ flowchart LR
 
 ### 2.1 物理分块布局与原生同步 Footer 统计
 
+**M2.2c-1 · 内存文件**。[brew-vortex](../../../crates/brew-vortex/src/lib.rs) 在内存中读写完整文件。Writer 初始化时接收一次逻辑 `Schema`，逐批写入 `Chunk`。Reader 按列序号投影，按左闭右开的行区间读取并返回 `Chunk`。两端直接使用 `brew-vector` 的向量。数组描述符只描述磁盘字节布局。当编码缓冲区与向量物理表示不兼容时，解码器可物化向量。
+
+容器遵循 [Vortex 文件规范](https://github.com/vortex-data/vortex/blob/0.99.0/docs/specs/file-format.md)。BrewDB 写入文件内嵌的 Schema，读者可独立打开文件。文件末尾 8 字节定位变长 Postscript，后者引用各元数据段。下图展示一种排列方式，读取以实际段引用为准。
+
+```text
+VTXF (4 bytes)
+Data segments + optional padding
+DType | Layout | optional Statistics | Footer
+Postscript (variable size)
+Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
+```
+
+**支持范围**。写入 `VortexWriter` 的每批数据必须已物化筛选结果。写入失败时回滚本批已追加的段。文件可跨多批，`VortexReader::read` 单次最多返回 `MAX_VECTOR_CHUNK_SIZE` 行。打开时验证目录，读取时只解码投影列中与范围相交的段，再按物理行号切片和拼接。文件结构校验无法识别所有载荷位翻转，M2.2c-2 需要在叶引用中校验内容完整性。
+
+- 支持非空根 Struct 下的有符号和无符号 32/64 位整数、Bool、Binary、Utf8、List 和 Struct。逻辑 List 无元素可空性标志，因此文件中的元素类型统一声明为可空。保留空列表、空字节和 NULL 的区别。单个 Flat 段最多 65,536 行，每个 List 段最多 65,536 个子元素。暂不支持嵌套常量或内联数组树。
+- 支持标准 Struct、Chunked、Flat 布局。无符号整数在整块填充后仍能节省载荷空间时使用无补丁 FastLanes BitPacked，可叠加 FOR。解码后返回 Flat。标准常量、布尔位图和 VarBin 等由同一套向量接口处理。
+- [互操作测试](../../../crates/brew-vortex/tests/interop.rs) 使用 Vortex 0.99.0 的受支持子集。FlatBuffers 绑定和 Protobuf 消息只描述线格式。官方引擎仅用于工作区外的验证。
+
+**兼容性验收**。[独立参考工程](../../../crates/brew-vortex/tests/reference/Cargo.toml) 固定 Vortex 0.99.0，显式启用 `core2026.08.3`，只验收上述支持子集。新增标准编码须同时覆盖实际编码命中和拒绝用例。升级参考版本时保留历史样例。
+
+- [整数编解码](../../../crates/brew-vortex/src/encoding/integer.rs) 复用官方 Vortex 0.99.0 使用的 `fastlanes 0.8.3`，按 1,024 项打包和解包。BrewDB 负责 FOR 基值、位宽选择、尾块、字节序、切片和向量构造。M2.4 再评估 Delta 和 `fsst-rs`，并审计 ALP、RLE 与字典编码的复用边界。
+- [官方 Schema](../../../crates/brew-vortex/flatbuffers/) 和生成的 Rust 绑定一起提交。升级时同步更新官方版本、Schema 和参考工程，使用 `flatc 26.12.11` 运行 `cargo xtask vortex-bindings`，再用 `cargo xtask vortex-bindings --check` 检查生成结果。可通过 `FLATC` 指定编译器。日常构建无需 flatc。
+- `cargo test --locked -p brew-vortex` 校验[夹具清单](../../../crates/brew-vortex/tests/fixtures/manifest.json)、CRC32、逻辑字段、物理编码树、元数据字节和两列 7 位 FastLanes 载荷，无需编译官方工程。
+- `cargo xtask vortex-compat` 在临时目录重新生成三份官方文件，逐字节核对固定夹具，双向读取 17 组固定种子的整数样例以及混合类型和可空数据。两端依据输入规则校验值。不同 Writer 可选择不同的合法布局。
+- `cargo xtask vortex-compat --full` 扩展至 80 组，覆盖 UInt32 的 1–31 位和 UInt64 的 1–63 位无补丁编码。参考工程使用其支持的工具链，已验证 Rust 1.98.1。产物保存在 `target/vxinterop/`。
+
+**M2.2c-2 · 清单**。Cellar 定义叶的 Schema 和物理行到文件条目的映射。每个不可变叶使用一个完整 Vortex 文件。根用 Cellar 原生二进制格式保存目录、内联条目和删除掩码。掩码位置以过滤前的原始行号为准。托管模式可将整叶存成一个 Ledger 值。即使后端返回全部字节，列投影仍可减少解码工作。
+
+**M2.4 · 数据文件**。以下对齐、统计与编码策略面向大型数据文件。小型内存文件无需为每列填充至 4 KiB。
+
 1. **两级跨列对齐物理粒度**：
    - **Row Group（行组）**：默认 `vortex_row_group_rows = 122,880` 行（精确等于 `15 × 8192`，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`），作为局部字典训练、FSST 符号表训练、跨列共享编码与级联决策粒度；
    - **Part（分片）**：每个 Row Group 内各列按 `vortex_part_rows = 8,192` 行/Part 跨列对齐切分（文件末尾允许尾段；超宽列按字节上限拆分子页）；
    - **4 KiB 块友好对齐**：列块、统计区与 Footer 尽量按 4 KiB 边界落盘，消除 Linux `O_DIRECT` 读放大。
-
-```text
-+------------------------------------------------------------------------------+
-| .vortex 物理文件布局（Little-Endian，4 KiB 块友好对齐，Footer 尾校验 CRC32C）|
-+------------------------------------------------------------------------------+
-| File Header (8B): magic "VTXF" (4B) + format_ver (u16) + flags (u16)         |
-+------------------------------------------------------------------------------+
-| Row Group 0 (122,880 rows = 15 × 8,192 Parts)                                |
-|   ├── Column 0 [Part 0..14]: Validity Bitmap + Encoded Payload (标准/扩展ID)  |
-|   ├── Column 1 [Part 0..14]: Validity Bitmap + Encoded Payload               |
-|   └── Multi-Column Group (可选 SHARED_TABLE / SHARED_DICT 共享段 + 列码流)    |
-+------------------------------------------------------------------------------+
-| Row Group 1 ... Row Group K-1                                                |
-+------------------------------------------------------------------------------+
-| Inline Statistics & Sketches Section (随写入同步生成，同步摘要进 DataFile)   |
-|   ├── File-Level Stats: row_count, null_count, exact min/max, sum, uncomp_sz |
-|   ├── Part-Level Stats: per-col per-part [row_count, null_count, min, max]   |
-|   └── Sketches: HyperLogLog (12-bit / 4 KiB) NDV + KMV Bottom-k (k=4096)     |
-+------------------------------------------------------------------------------+
-| Layout Metadata: RG 偏移、列编码树描述、扩展编码清单                          |
-+------------------------------------------------------------------------------+
-| Postscript (32B): layout_off, layout_len, stats_off, stats_len, crc32c, "VTXF"|
-+------------------------------------------------------------------------------+
-```
 
 2. **单遍流式统计与 Sketch 生成**：Writer 写出 `.vortex` 时同步计算文件级与 Part 级精确统计（`row_count`、`null_count`、精确 `min`/`max`、NaN 标记、`sum`、未压缩字节数）以及 12-bit HLL（4 KiB）与 KMV Bottom-k（`k = 4096`，用于微秒级 Jaccard 相似度预筛 `SHARED_DICT`）。写完后直接将文件级 Footer 统计随 `DataFile.stats` 写入 Cellar 提交记录，**读者永不回写统计**。
 

@@ -1,0 +1,45 @@
+{
+  "vortex": "0.99.0",
+  "edition": "core2026.08.3",
+  "files": [
+    {
+      "file": "official.vortex",
+      "rows": 3,
+      "schema": [
+        "id: UINT64 NOT NULL",
+        "part: LIST<BINARY> NOT NULL",
+        "kind: UINT32 NOT NULL",
+        "base: UINT64 NOT NULL",
+        "constant: UINT32 NOT NULL",
+        "small: INT32 NOT NULL",
+        "seq: INT64 NOT NULL",
+        "flag: BOOLEAN NOT NULL",
+        "name: VARCHAR"
+      ],
+      "rule": "mixed values and nested nulls, interop.rs",
+      "crc32": "a154a604"
+    },
+    {
+      "file": "packed.vortex",
+      "rows": 1025,
+      "schema": [
+        "a: UINT32 NOT NULL",
+        "b: UINT64 NOT NULL"
+      ],
+      "rule": "xorshift64, seed 38, 7-bit, fixtures/cases.rs",
+      "crc32": "5ecc4cc8"
+    },
+    {
+      "file": "edge.vortex",
+      "rows": 3,
+      "schema": [
+        "flag: BOOLEAN",
+        "text: VARCHAR",
+        "part: LIST<BINARY>",
+        "missing: UINT64"
+      ],
+      "rule": "null, empty, long UTF-8 and opaque binary, interop.rs",
+      "crc32": "11154a5a"
+    }
+  ]
+}

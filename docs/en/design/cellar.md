@@ -74,34 +74,40 @@ flowchart LR
 
 ### 2.1 Physical blocking layout and synchronous footer statistics
 
+**M2.2c-1 · In-memory files.** [brew-vortex](../../../crates/brew-vortex/src/lib.rs) reads and writes complete files in memory. The writer takes a logical `Schema` once and consumes `Chunk` batches. The reader projects fields by ordinal and reads a half-open row range into a `Chunk`. Both paths use `brew-vector` vectors directly. Serialized array descriptors describe the bytes on disk. Decoders may materialize a vector when its physical representation differs from the encoded buffers.
+
+The [Vortex file specification](https://github.com/vortex-data/vortex/blob/0.99.0/docs/specs/file-format.md) defines the container. BrewDB embeds the schema for self-contained reads. The final eight bytes locate the variable-length Postscript, which references the metadata segments. The diagram shows one possible order. Readers follow the segment references.
+
+```text
+VTXF (4 bytes)
+Data segments + optional padding
+DType | Layout | optional Statistics | Footer
+Postscript (variable size)
+Version (u16 LE) | Postscript length (u16 LE) | VTXF (4 bytes)
+```
+
+**Supported subset.** Materialize selections before calling `VortexWriter::write`. A failed write rolls back all segments appended for that batch. A file can span many batches. Each `VortexReader::read` returns at most `MAX_VECTOR_CHUNK_SIZE` rows. Opening validates the directory. Reading decodes intersecting segments of projected columns, slices by physical row and joins the pieces. Structural validation cannot detect every payload bit flip. M2.2c-2 must verify content integrity against leaf references.
+
+- A non-nullable root struct contains signed and unsigned 32/64-bit integers, Bool, Binary, Utf8, List and Struct. Logical List has no element nullability flag, so the supported file schema declares list elements nullable. Empty lists, empty bytes and nulls remain distinct. Each Flat segment holds at most 65,536 rows. Each List segment holds at most 65,536 child elements. Nested constants and inline array trees are unsupported.
+- Layouts include standard Struct, Chunked and Flat. Unsigned columns use unpatched FastLanes BitPacked with optional FOR when padded blocks save payload bytes. They decode to Flat vectors. Standard constants, boolean bitmaps and VarBin use the same vector interface.
+- [Interop tests](../../../crates/brew-vortex/tests/interop.rs) cover this subset with Vortex 0.99.0. FlatBuffers bindings and Protobuf messages describe the wire format. The official engine runs only in a separate verification project.
+
+**Compatibility gate**. The [isolated reference project](../../../crates/brew-vortex/tests/reference/Cargo.toml) pins Vortex 0.99.0 and explicitly enables `core2026.08.3`. This targets the supported subset above. New standard encodings need both a positive wire check and a rejection case. Preserve old samples when updating the reference.
+
+- The [integer codec](../../../crates/brew-vortex/src/encoding/integer.rs) uses the same `fastlanes 0.8.3` kernels as Vortex 0.99.0 for packing and unpacking blocks of 1,024 values. BrewDB handles FOR bases, width selection, tails, byte order, slicing and vector construction. M2.4 will evaluate Delta and `fsst-rs` and review reuse for ALP, RLE and dictionaries.
+- Commit the [upstream schemas](../../../crates/brew-vortex/flatbuffers/) with their generated Rust bindings. Update the pinned upstream version, schemas and reference project together. Use `flatc 26.12.11` with `cargo xtask vortex-bindings` and verify with `cargo xtask vortex-bindings --check`. Set `FLATC` to select a compiler. Ordinary builds need no flatc.
+- `cargo test --locked -p brew-vortex` checks the [fixture inventory](../../../crates/brew-vortex/tests/fixtures/manifest.json), CRC32, logical fields, physical encoding trees, metadata bytes and both 7-bit FastLanes payloads without building upstream.
+- `cargo xtask vortex-compat` regenerates three official files in a temporary directory, verifies their bytes against the pinned fixtures and cross-reads 17 seeded integer cases plus mixed and nullable data. Both engines compare values against the input rules. Different writers may legally choose different layouts.
+- `cargo xtask vortex-compat --full` extends the matrix to 80 cases, including every unpatched width 1–31 for UInt32 and 1–63 for UInt64. Use a toolchain supported by the reference project (tested on Rust 1.98.1). Artifacts remain under `target/vxinterop/`.
+
+**M2.2c-2 · Manifests.** Cellar owns the leaf schema and the mapping from physical rows to file entries. One immutable leaf occupies one complete Vortex file. The root holds the directory, inline entries and removal masks in Cellar's binary format. Mask positions refer to original rows before filtering. A managed Ledger value can hold the entire leaf. Projection saves decoding work even when the backend returns all bytes.
+
+**M2.4 · Data files.** The following alignment, statistics and encoding policies target large data files. Small in-memory files need no 4 KiB padding per column.
+
 1. **Two-level column-aligned granularity:**
    - **Row Group:** Default `vortex_row_group_rows = 122,880` rows (exact `15 × 8192`, aligned with `brew-vector`'s `VECTOR_SIZE = 8192`), governing local dictionary training, FSST symbol table training, cross-column shared encodings, and cascade selection.
    - **Part:** Columns within each Row Group align strictly at `vortex_part_rows = 8,192` rows/Part (with shorter final tail parts; ultra-wide columns may sub-split by byte cap).
    - **4 KiB block-friendly alignment:** Column chunks, statistics, and footer align to 4 KiB boundaries where practical to eliminate Linux `O_DIRECT` read amplification.
-
-```text
-+------------------------------------------------------------------------------+
-| .vortex Physical File Layout (Little-Endian, 4 KiB aligned, CRC32C footer)   |
-+------------------------------------------------------------------------------+
-| File Header (8B): magic "VTXF" (4B) + format_ver (u16) + flags (u16)         |
-+------------------------------------------------------------------------------+
-| Row Group 0 (122,880 rows = 15 × 8,192 Parts)                                |
-|   ├── Column 0 [Part 0..14]: Validity Bitmap + Encoded Payload (Std / Ext ID)|
-|   ├── Column 1 [Part 0..14]: Validity Bitmap + Encoded Payload               |
-|   └── Multi-Column Group (optional SHARED_TABLE / SHARED_DICT + code streams)|
-+------------------------------------------------------------------------------+
-| Row Group 1 ... Row Group K-1                                                |
-+------------------------------------------------------------------------------+
-| Inline Statistics & Sketches Section (computed synchronously during write)   |
-|   ├── File-Level Stats: row_count, null_count, exact min/max, sum, uncomp_sz |
-|   ├── Part-Level Stats: per-col per-part [row_count, null_count, min, max]   |
-|   └── Sketches: HyperLogLog (12-bit / 4 KiB) NDV + KMV Bottom-k (k=4096)     |
-+------------------------------------------------------------------------------+
-| Layout Metadata: RG offsets, column encoding trees, extension encoding list  |
-+------------------------------------------------------------------------------+
-| Postscript (32B): layout_off, layout_len, stats_off, stats_len, crc32c, "VTXF"|
-+------------------------------------------------------------------------------+
-```
 
 2. **Single-pass synchronous statistics & sketches:** During write, the writer produces exact file- and part-level statistics (`row_count`, `null_count`, exact `min`/`max`, NaN flags, `sum`, uncompressed size) plus 12-bit HLL (4 KiB) and KMV Bottom-k (`k = 4096`, for microsecond Jaccard similarity pre-screening of `SHARED_DICT`). File-level footer stats are immediately stored in Cellar's `DataFile.stats` at commit—**readers never write statistics back**.
 
