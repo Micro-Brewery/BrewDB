@@ -1,16 +1,28 @@
 //! Logical table changes shared by managed and standalone catalogs.
 use crate::{DataFile, FileSeq, TableId, TableMetadata};
-use brew_common::{AttemptId, BrewError};
+use brew_common::BrewError;
 use std::{fmt, str::FromStr, sync::Arc};
 
-/// Catalog-wide outcome of one attempt, shared by all participating tables.
+brew_common::define_uuid_v7_id!(
+    /// Identity of a Cellar transaction, shared by all participating tables.
+    /// Retries of the same intent retain this ID. Commit numbers order table versions.
+    ///
+    /// ```compile_fail
+    /// use brew_cellar::TxnId;
+    /// let _ = TxnId::new_v7() < TxnId::new_v7();
+    /// ```
+    TxnId,
+    ordered = false
+);
+
+/// Catalog-wide outcome of one transaction, shared by all participating tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitStatus {
     /// All changes were published.
     Committed,
-    /// Publication was definitively rejected. A fresh attempt is safe.
+    /// Publication was definitively rejected. A fresh transaction is safe.
     Aborted,
-    /// No final decision is known. Retain the original attempt and its files.
+    /// No final decision is known. Retain the original transaction and its files.
     Unknown,
 }
 
@@ -187,12 +199,12 @@ pub enum Action {
 }
 
 /// One accepted table version. The catalog owns publication, fencing and
-/// resolution of uncertain attempts. Replay consumes only logical fields.
+/// resolution of uncertain transactions. Replay consumes only logical fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     pub table_id: TableId,
     pub number: CommitNumber,
-    pub attempt_id: AttemptId,
+    pub txn_id: TxnId,
     /// Absolute table high-water mark after this commit.
     pub seq_high_water: SequenceNumber,
     pub actions: Vec<Action>,

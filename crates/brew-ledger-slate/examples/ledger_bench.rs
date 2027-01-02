@@ -1,11 +1,8 @@
 //! Release driver for docs/perf/6-ledger.md. Only use disposable storage.
-use brew_common::{
-    AttemptId,
-    metrics::{MetricValue, MetricsRegistry},
-};
+use brew_common::metrics::{MetricValue, MetricsRegistry};
 use brew_filesystem::{FileId, FileSystem, LocalFileSystem, MemoryFileSystem};
 use brew_ledger::{
-    Decision, Key, Ledger, LedgerRead, MemoryLedger, Namespace, ScanOptions, WriteOp,
+    Decision, Key, Ledger, LedgerRead, MemoryLedger, Namespace, ScanOptions, TxnId, WriteOp,
 };
 use brew_ledger_slate::SlateLedger;
 use std::{env, sync::Arc, time::Instant};
@@ -52,8 +49,8 @@ fn key(i: usize) -> Key {
         key: i.to_be_bytes().to_vec(),
     }
 }
-fn id(i: usize) -> AttemptId {
-    AttemptId::from_u128(i as u128 + 1)
+fn id(i: usize) -> TxnId {
+    TxnId::from_u128(i as u128 + 1)
 }
 
 async fn seed(db: &dyn Ledger) -> Result {

@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::id::{AttemptId, QueryId, TxnId};
+use crate::id::{QueryId, format_uuid};
 
 /// Result alias using [`BrewError`].
 pub type BrewResult<T> = Result<T, BrewError>;
@@ -190,7 +190,7 @@ impl ErrorKind {
     /// Whether an operation failing with this error may be safely retried on a fresh snapshot.
     ///
     /// Note: [`ErrorKind::CommitOutcomeUnknown`] is **strictly non-retryable** (`false`)
-    /// until the caller verifies whether the original attempt landed.
+    /// until the caller verifies whether the original transaction committed.
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
@@ -225,8 +225,8 @@ pub const fn is_valid_sqlstate(sqlstate: &str) -> bool {
 /// Structured diagnostic metadata attached to a [`BrewError`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ErrorMetadata {
-    pub txn_id: Option<TxnId>,
-    pub attempt_id: Option<AttemptId>,
+    /// Diagnostic UUID of the reporting domain. Each source keeps its own identity.
+    pub txn_id: Option<u128>,
     pub query_id: Option<QueryId>,
     pub object_key: Option<String>,
     pub context: Vec<String>,
@@ -307,16 +307,8 @@ impl BrewError {
         Self::new(ErrorKind::Fenced, msg)
     }
 
-    pub fn commit_outcome_unknown(
-        txn_id: TxnId,
-        attempt_id: Option<AttemptId>,
-        msg: impl Into<String>,
-    ) -> Self {
-        let mut err = Self::new(ErrorKind::CommitOutcomeUnknown, msg).with_txn_id(txn_id);
-        if let Some(aid) = attempt_id {
-            err = err.with_attempt_id(aid);
-        }
-        err
+    pub fn commit_outcome_unknown(txn_id: u128, msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::CommitOutcomeUnknown, msg).with_txn_id(txn_id)
     }
 
     pub fn query_expired(msg: impl Into<String>) -> Self {
@@ -461,13 +453,8 @@ impl BrewError {
         Ok(self)
     }
 
-    pub fn with_txn_id(mut self, txn_id: TxnId) -> Self {
+    pub fn with_txn_id(mut self, txn_id: u128) -> Self {
         self.0.metadata.txn_id = Some(txn_id);
-        self
-    }
-
-    pub fn with_attempt_id(mut self, attempt_id: AttemptId) -> Self {
-        self.0.metadata.attempt_id = Some(attempt_id);
         self
     }
 
@@ -498,10 +485,9 @@ impl fmt::Display for BrewError {
             write!(f, " (query_id={query_id})")?;
         }
         if let Some(txn_id) = self.0.metadata.txn_id {
-            write!(f, " (txn_id={txn_id})")?;
-        }
-        if let Some(attempt_id) = self.0.metadata.attempt_id {
-            write!(f, " (attempt_id={attempt_id})")?;
+            f.write_str(" (txn_id=")?;
+            format_uuid(txn_id, f)?;
+            f.write_str(")")?;
         }
         if let Some(key) = &self.0.metadata.object_key {
             write!(f, " (object={key})")?;

@@ -1,9 +1,9 @@
 //! Ledger contract checks through the production filesystem and SlateDB adapter.
-use brew_common::{AttemptId, DatabaseId, ErrorKind};
+use brew_common::{DatabaseId, ErrorKind};
 use brew_filesystem::{LocalFileSystem, MemoryFileSystem};
 use brew_ledger::{
     Decision, Key, Ledger, LedgerRead, LedgerTransaction, MemoryLedger, Namespace, Record,
-    Revision, ScanOptions, WriteOp,
+    Revision, ScanOptions, TxnId, WriteOp,
 };
 use brew_ledger_slate::SlateLedger;
 use std::{
@@ -60,7 +60,7 @@ async fn stage(
     id: u128,
     ops: impl IntoIterator<Item = (Key, WriteOp)>,
 ) -> Result<Box<dyn LedgerTransaction>> {
-    let mut tx = db.begin(AttemptId::from_u128(id)).await?;
+    let mut tx = db.begin(TxnId::from_u128(id)).await?;
     for (key, op) in ops {
         tx.apply(key, op)?;
     }
@@ -135,7 +135,7 @@ fn restart_resolves_lost_replies_without_republishing() -> Result {
     let result = run(async {
         let local = Arc::new(LocalFileSystem::at(&dir).await?);
         let db = SlateLedger::open(local.clone(), "ledger").await?;
-        let first = db.decision(AttemptId::from_u128(1)).await?.unwrap();
+        let first = db.decision(TxnId::from_u128(1)).await?.unwrap();
         let rev = committed(first);
         assert_eq!(db.revision().await?, Some(rev));
         assert_eq!(
@@ -153,7 +153,7 @@ fn restart_resolves_lost_replies_without_republishing() -> Result {
             })
         );
         assert_eq!(
-            db.decision(AttemptId::from_u128(2)).await?,
+            db.decision(TxnId::from_u128(2)).await?,
             Some(Decision::Conflict)
         );
         assert!(db.get(&key(b"partial")).await?.is_none());
@@ -195,7 +195,7 @@ fn restart_resolves_lost_replies_without_republishing() -> Result {
         assert_eq!(db.revision().await?, Some(deleted));
         assert!(db.get(&table).await?.is_none());
         assert!(db.get(&key(b"partial")).await?.is_none());
-        assert_eq!(db.decision(AttemptId::from_u128(1)).await?, Some(first));
+        assert_eq!(db.decision(TxnId::from_u128(1)).await?, Some(first));
         db.close().await?;
         Ok(())
     });
@@ -227,8 +227,8 @@ fn concurrent_independent_commits_and_same_revision_race() -> Result {
         let left = tokio::spawn(c.commit());
         let right = tokio::spawn(d.commit());
         let (x, y) = (left.await??, right.await??);
-        assert_eq!(db.decision(AttemptId::from_u128(3)).await?, Some(x));
-        assert_eq!(db.decision(AttemptId::from_u128(4)).await?, Some(y));
+        assert_eq!(db.decision(TxnId::from_u128(3)).await?, Some(x));
+        assert_eq!(db.decision(TxnId::from_u128(4)).await?, Some(y));
         let (rev, value) = match (x, y) {
             (Decision::Committed(r), Decision::Conflict) => (r, 3),
             (Decision::Conflict, Decision::Committed(r)) => (r, 4),
@@ -335,7 +335,7 @@ fn prefix_pages_pin_the_view_and_protect_unread_keys() -> Result {
             }
         );
         overlay.rollback().await?;
-        assert_eq!(db.decision(AttemptId::from_u128(4)).await?, None);
+        assert_eq!(db.decision(TxnId::from_u128(4)).await?, None);
         assert!(db.get(&draft).await?.is_none());
         assert!(db.get(&a).await?.is_some());
         db.close().await?;
@@ -399,7 +399,7 @@ fn concurrent_retries_share_the_same_durable_decision() -> Result {
             let decision = left.await??;
             assert_eq!(decision, right.await??);
             assert_eq!(matches!(decision, Decision::Committed(_)), expected);
-            assert_eq!(db.decision(AttemptId::from_u128(id)).await?, Some(decision));
+            assert_eq!(db.decision(TxnId::from_u128(id)).await?, Some(decision));
         }
         assert_eq!(
             db.revision().await?,
@@ -411,7 +411,7 @@ fn concurrent_retries_share_the_same_durable_decision() -> Result {
 }
 
 // Run the very same operations against both backends. Revisions may have gaps.
-async fn mixed_attempts(db: &dyn Ledger) -> Result {
+async fn mixed_transactions(db: &dyn Ledger) -> Result {
     let guard = key(b"guard");
     let source = key(b"source");
     let seed = [
@@ -448,7 +448,7 @@ async fn mixed_attempts(db: &dyn Ledger) -> Result {
     assert_eq!(db.get(&managed()).await?, None);
     assert_eq!(db.revision().await?, Some(first));
 
-    // Make every condition true. Only a fresh attempt may now publish.
+    // Make every condition true. Only a fresh transaction may now publish.
     let removed = committed(
         stage(db, 3, [(guard.clone(), WriteOp::Delete(first))])
             .await?
@@ -472,10 +472,10 @@ async fn mixed_attempts(db: &dyn Ledger) -> Result {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
         }
     }
-    assert_eq!(db.decision(AttemptId::from_u128(2)).await?, Some(rejected));
+    assert_eq!(db.decision(TxnId::from_u128(2)).await?, Some(rejected));
     assert_eq!(db.revision().await?, Some(removed));
 
-    // Same attempt ID and overlapping views, different payloads. A competing
+    // Same transaction ID and overlapping views, different payloads. A competing
     // caller must not receive the winning decision for the wrong operation.
     let a = stage(db, 4, transfer(3)).await?;
     let b = stage(db, 4, transfer(4)).await?;
@@ -489,7 +489,7 @@ async fn mixed_attempts(db: &dyn Ledger) -> Result {
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     let last = committed(decision);
     assert!(last > removed);
-    assert_eq!(db.decision(AttemptId::from_u128(4)).await?, Some(decision));
+    assert_eq!(db.decision(TxnId::from_u128(4)).await?, Some(decision));
     assert_eq!(db.get(&source).await?, None);
     assert_eq!(
         db.get(&managed()).await?,
@@ -503,14 +503,14 @@ async fn mixed_attempts(db: &dyn Ledger) -> Result {
 }
 
 #[test]
-fn mixed_attempts_match_memory_and_local_slate() -> Result {
-    let dir = env::temp_dir().join(AttemptId::new_v7().to_string());
+fn mixed_transactions_match_memory_and_local_slate() -> Result {
+    let dir = env::temp_dir().join(brew_common::id::generate_uuid_v7_u128().to_string());
     fs::create_dir(&dir)?;
     let result = run(async {
-        mixed_attempts(&MemoryLedger::new()).await?;
+        mixed_transactions(&MemoryLedger::new()).await?;
         let local = Arc::new(LocalFileSystem::at(&dir).await?);
         let db = SlateLedger::create(local, "ledger").await?;
-        mixed_attempts(&db).await?;
+        mixed_transactions(&db).await?;
         db.close().await?;
         Ok(())
     });
@@ -525,7 +525,7 @@ fn invalid_and_unpolled_writes_leave_no_decision() -> Result {
         assert!(SlateLedger::open(fs.clone(), "missing").await.is_err());
         let db = SlateLedger::create(fs.clone(), "ledger").await?;
         assert!(SlateLedger::create(fs, "ledger").await.is_err());
-        assert!(db.begin(AttemptId::from_u128(0)).await.is_err());
+        assert!(db.begin(TxnId::from_u128(0)).await.is_err());
         let mut tx = stage(&db, 1, [(managed(), put(None, 1))]).await?;
         assert!(tx.apply(managed(), put(None, 2)).is_err());
         assert!(tx.commit().await.is_err());
@@ -533,7 +533,7 @@ fn invalid_and_unpolled_writes_leave_no_decision() -> Result {
         assert!(only_check.commit().await.is_err());
         drop(stage(&db, 3, [(managed(), put(None, 3))]).await?.commit());
         for id in 1..=3 {
-            assert_eq!(db.decision(AttemptId::from_u128(id)).await?, None);
+            assert_eq!(db.decision(TxnId::from_u128(id)).await?, None);
         }
         assert_eq!(db.revision().await?, None);
         assert!(db.get(&managed()).await?.is_none());
@@ -590,8 +590,8 @@ fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
         }
         assert!(first.get(&managed()).await.is_err());
         assert!(first.revision().await.is_err());
-        assert!(first.decision(AttemptId::from_u128(1)).await.is_err());
-        assert!(first.begin(AttemptId::from_u128(3)).await.is_err());
+        assert!(first.decision(TxnId::from_u128(1)).await.is_err());
+        assert!(first.begin(TxnId::from_u128(3)).await.is_err());
         assert!(first.snapshot().await.is_err());
         let empty = ScanOptions {
             namespace: Namespace::System,
@@ -625,7 +625,7 @@ fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
         assert!(next > rev);
         second.close().await?;
         let third = SlateLedger::open(fs, "ledger").await?;
-        assert_eq!(third.decision(AttemptId::from_u128(2)).await?, None);
+        assert_eq!(third.decision(TxnId::from_u128(2)).await?, None);
         assert_eq!(
             third.get(&managed()).await?,
             Some(Record {
@@ -752,7 +752,7 @@ fn ledger_metrics_cover_each_completed_operation_once() -> Result {
             };
             drop(db.get(&managed()));
             let view = db.snapshot().await?;
-            let pending = db.begin(AttemptId::from_u128(5)).await?.commit();
+            let pending = db.begin(TxnId::from_u128(5)).await?.commit();
             assert_eq!(count("ledger.active_transactions", ""), 1);
             assert_eq!(count("ledger.active_snapshots", ""), 1);
             drop(pending);

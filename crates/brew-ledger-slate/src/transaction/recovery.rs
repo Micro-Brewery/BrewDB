@@ -1,9 +1,8 @@
 //! Kill an isolated local writer at exact boundaries inside Inner::publish.
 use super::{Inner, WriteHandle};
 use crate::{SlateLedger, settings};
-use brew_common::AttemptId;
 use brew_filesystem::LocalFileSystem;
-use brew_ledger::{Decision, Key, Ledger, LedgerRead, Namespace, Record, WriteOp};
+use brew_ledger::{Decision, Key, Ledger, LedgerRead, Namespace, Record, TxnId, WriteOp};
 use std::{
     env, fs,
     io::Read,
@@ -45,8 +44,8 @@ fn keys() -> [Key; 2] {
     })
 }
 
-async fn submit(db: &SlateLedger, attempt: AttemptId) -> Decision {
-    let mut txn = db.begin(attempt).await.unwrap();
+async fn submit(db: &SlateLedger, txn_id: TxnId) -> Decision {
+    let mut txn = db.begin(txn_id).await.unwrap();
     for key in keys() {
         let value = key.key.clone();
         txn.apply(
@@ -61,8 +60,8 @@ async fn submit(db: &SlateLedger, attempt: AttemptId) -> Decision {
     txn.commit().await.unwrap()
 }
 
-async fn verify(db: &SlateLedger, attempt: AttemptId, decision: Option<Decision>) {
-    assert_eq!(db.decision(attempt).await.unwrap(), decision);
+async fn verify(db: &SlateLedger, txn_id: TxnId, decision: Option<Decision>) {
+    assert_eq!(db.decision(txn_id).await.unwrap(), decision);
     let revision = decision.map(|d| match d {
         Decision::Committed(r) => r,
         Decision::Conflict => panic!("unexpected conflict"),
@@ -110,7 +109,7 @@ fn crash_boundaries() {
         .enable_all()
         .build()
         .unwrap();
-    let attempt = AttemptId::from_u128(1);
+    let txn_id = TxnId::from_u128(1);
     if let Ok(stage) = env::var(CHILD) {
         rt.block_on(async {
             let mount = LocalFileSystem::at(&env::current_dir().unwrap())
@@ -126,13 +125,16 @@ fn crash_boundaries() {
                 .await
                 .unwrap();
             STAGE.set(stage).unwrap();
-            submit(&db, attempt).await;
+            submit(&db, txn_id).await;
             panic!("writer passed the selected boundary");
         });
     }
 
     for stage in [BEFORE_COMMIT, BEFORE_FLUSH, DURABLE] {
-        let dir = env::temp_dir().join(format!("brew-{stage}-{}", AttemptId::new_v7()));
+        let dir = env::temp_dir().join(format!(
+            "brew-{stage}-{}",
+            brew_common::id::generate_uuid_v7_u128()
+        ));
         fs::create_dir(&dir).unwrap();
         let seq = kill_writer(&dir, stage);
         let recover = async {
@@ -140,13 +142,13 @@ fn crash_boundaries() {
             let db = SlateLedger::open(mount, "ledger").await.unwrap();
             let expected = (stage == DURABLE)
                 .then(|| Decision::Committed(crate::codec::revision(seq).unwrap()));
-            verify(&db, attempt, expected).await;
-            let published = submit(&db, attempt).await;
+            verify(&db, txn_id, expected).await;
+            let published = submit(&db, txn_id).await;
             if let Some(original) = expected {
                 assert_eq!(published, original);
             }
-            assert_eq!(submit(&db, attempt).await, published);
-            verify(&db, attempt, Some(published)).await;
+            assert_eq!(submit(&db, txn_id).await, published);
+            verify(&db, txn_id, Some(published)).await;
             db.close().await.unwrap();
         };
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(30), recover).await })

@@ -6,8 +6,15 @@ mod memory;
 pub mod metrics;
 pub use memory::MemoryLedger;
 
-use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
+use brew_common::{BrewError, BrewResult, DatabaseId};
 use std::{num::NonZeroU64, pin::Pin};
+
+brew_common::define_uuid_v7_id!(
+    /// Stable identity of one Ledger transaction. Reuse only with the same
+    /// intent when recovering a lost acknowledgement. Revisions order writes.
+    TxnId,
+    ordered = false
+);
 
 /// Storage scope, independent of the types of metadata stored in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,7 +120,7 @@ impl WriteOp {
     }
 }
 
-/// Both outcomes are terminal for the original attempt.
+/// Both outcomes are terminal for the original transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Committed(Revision),
@@ -144,7 +151,7 @@ pub trait LedgerTransaction: LedgerRead {
     /// since begin to any read or written key or scanned prefix, including phantoms.
     /// Dropping before first poll has no effect. After polling, cancellation,
     /// timeout or a lost reply may leave the outcome unknown. Keep file references
-    /// and resolve the original attempt before retrying the same operations.
+    /// and resolve the original transaction before retrying the same operations.
     fn commit(self: Box<Self>) -> LedgerFuture<'static, Decision>;
     /// Discard all staged operations without recording a decision.
     fn rollback(self: Box<Self>) -> LedgerFuture<'static, ()>;
@@ -158,7 +165,7 @@ pub trait Ledger: LedgerRead {
     fn snapshot(&self) -> LedgerFuture<'_, Box<dyn LedgerRead>>;
     /// A retry must match the original keys, conditions, payloads and read
     /// dependencies. Reuse with a different operation set is invalid.
-    fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>>;
+    fn begin(&self, txn_id: TxnId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>>;
     /// None means unresolved. Never infer rollback or release referenced files.
-    fn decision(&self, attempt: AttemptId) -> LedgerFuture<'_, Option<Decision>>;
+    fn decision(&self, txn_id: TxnId) -> LedgerFuture<'_, Option<Decision>>;
 }

@@ -6,7 +6,7 @@
 //! live here, while specialized types whose consumers share a higher-layer
 //! ancestor live in that LCA crate.
 //!
-//! - [`id`]: Shared database, query, transaction and attempt IDs and UUIDv7 primitives.
+//! - [`id`]: Shared database and query IDs and UUIDv7 primitives.
 //! - [`types`]: Canonical [`LogicalType`] definitions and lossless implicit coercion rules.
 //! - [`schema`]: Pure logical [`Field`] and [`Schema`] metadata (no mandatory `ColumnId`,
 //!   permits duplicate/derived column names; separated from hot-path `brew-vector::Chunk`).
@@ -34,7 +34,7 @@ pub use config::{
     dotted_key_to_env_var, env_var_to_dotted_key,
 };
 pub use error::{BrewError, BrewResult, ErrorKind, ErrorMetadata, ErrorStage, is_valid_sqlstate};
-pub use id::{AttemptId, DatabaseId, QueryId, TxnId};
+pub use id::{DatabaseId, QueryId};
 pub use metrics::{
     Counter, Gauge, Histogram, HistogramSnapshot, MetricDescriptor, MetricKind, MetricSample,
     MetricUnit, MetricValue, MetricsRegistry, MetricsSnapshot,

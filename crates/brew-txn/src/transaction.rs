@@ -1,5 +1,21 @@
-use brew_common::{AttemptId, BrewResult, DatabaseId, TxnId};
+use brew_common::{BrewResult, DatabaseId, define_uuid_v7_id};
 use std::{any::Any, pin::Pin};
+
+define_uuid_v7_id!(
+    /// Engine transaction identity for coordination and outcome resolution (UUIDv7).
+    ///
+    /// Intentionally does **not** implement `PartialOrd` or `Ord`: `TxnId` must
+    /// never be compared to determine visibility order.
+    ///
+    /// ```compile_fail
+    /// use brew_txn::TxnId;
+    /// let a = TxnId::new_v7();
+    /// let b = TxnId::new_v7();
+    /// let _ = a < b;
+    /// ```
+    TxnId,
+    ordered = false
+);
 
 /// Executor-independent asynchronous operation on one database.
 pub type TxnFuture<'a, T> = Pin<Box<dyn Future<Output = BrewResult<T>> + Send + 'a>>;
@@ -24,9 +40,9 @@ pub enum Decision {
 /// any partially acquired resources.
 pub trait TransactionManager: Send + Sync {
     fn database_id(&self) -> DatabaseId;
-    fn begin(&self, txn: TxnId, attempt: AttemptId) -> TxnFuture<'_, Box<dyn Transaction>>;
-    /// Look up the original attempt on its writer, including after a restart.
-    fn resolve(&self, attempt: AttemptId) -> TxnFuture<'_, Option<Decision>>;
+    fn begin(&self, txn: TxnId) -> TxnFuture<'_, Box<dyn Transaction>>;
+    /// Look up the original transaction on its writer, including after a restart.
+    fn resolve(&self, txn: TxnId) -> TxnFuture<'_, Option<Decision>>;
 }
 
 /// A database-local handle. Drop releases unpublished resources. Once

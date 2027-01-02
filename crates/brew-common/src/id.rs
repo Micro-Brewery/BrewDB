@@ -4,8 +4,6 @@
 //! - Global entities and cross-layer objects use 128-bit RFC 9562 UUIDv7
 //!   `#[repr(transparent)]` newtypes requiring zero central ID coordination,
 //!   generated via lock-free atomic timestamp/counter state and `thread_local!` entropy.
-//! - **`TxnId` intentionally does NOT implement `PartialOrd` or `Ord`** so it
-//!   can never be mistakenly compared for MVCC / row visibility ordering.
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -294,27 +292,5 @@ define_uuid_v7_id!(
 define_uuid_v7_id!(
     /// Globally unique query identifier (UUIDv7, OpenTelemetry TraceID compatible).
     QueryId,
-    ordered = true
-);
-
-define_uuid_v7_id!(
-    /// Globally unique transaction identity for 2PC paths and idempotency (UUIDv7).
-    ///
-    /// Intentionally does **not** implement `PartialOrd` or `Ord`: `TxnId` must
-    /// never be compared to determine visibility order.
-    ///
-    /// ```compile_fail
-    /// use brew_common::TxnId;
-    /// let a = TxnId::new_v7();
-    /// let b = TxnId::new_v7();
-    /// let _ = a < b;
-    /// ```
-    TxnId,
-    ordered = false
-);
-
-define_uuid_v7_id!(
-    /// Stable identity of one commit attempt for idempotency and outcome resolution (UUIDv7).
-    AttemptId,
     ordered = true
 );

@@ -3,11 +3,11 @@ use super::{
     codec::{self, Reads},
     io,
 };
-use brew_common::{AttemptId, BrewError, BrewResult};
+use brew_common::{BrewError, BrewResult};
 use brew_ledger::metrics::{ActiveView, Operation};
 use brew_ledger::{
     Decision, Key, LedgerFuture, LedgerRead, LedgerTransaction, Record, Revision, ScanOptions,
-    ScanResult, WriteOp,
+    ScanResult, TxnId, WriteOp,
 };
 use slatedb::{DbTransaction, ErrorKind, IsolationLevel, KeyValue, WriteHandle};
 use std::{
@@ -26,7 +26,7 @@ pub(super) struct Transaction {
     pub(super) active: Option<ActiveView>,
     inner: Arc<Inner>,
     txn: DbTransaction,
-    attempt: Option<AttemptId>,
+    txn_id: Option<TxnId>,
     at: Option<Revision>,
     ops: BTreeMap<Key, WriteOp>,
     reads: Mutex<Reads>,
@@ -37,14 +37,14 @@ impl Transaction {
     pub(super) fn new(
         inner: Arc<Inner>,
         txn: DbTransaction,
-        attempt: Option<AttemptId>,
+        txn_id: Option<TxnId>,
         at: Option<Revision>,
     ) -> Self {
         Self {
             active: None,
             inner,
             txn,
-            attempt,
+            txn_id,
             at,
             ops: BTreeMap::new(),
             reads: Mutex::default(),
@@ -65,7 +65,7 @@ impl Transaction {
             codec::check_len(o.namespace, after)?;
         }
         self.inner.check()?;
-        if self.attempt.is_some() {
+        if self.txn_id.is_some() {
             self.reads()?.prefixes.insert(Key {
                 namespace: o.namespace,
                 key: o.prefix.clone(),
@@ -151,7 +151,7 @@ impl Transaction {
             active: _active,
             inner,
             txn,
-            attempt,
+            txn_id,
             ops,
             reads,
             failed,
@@ -160,8 +160,8 @@ impl Transaction {
         if failed || ops.values().all(|op| matches!(op, WriteOp::Check(_))) {
             return Err(BrewError::invalid_input("commit requires a valid mutation"));
         }
-        let attempt =
-            codec::attempt_key(attempt.ok_or_else(|| BrewError::internal("snapshot commit"))?);
+        let decision_key =
+            codec::decision_key(txn_id.ok_or_else(|| BrewError::internal("snapshot commit"))?);
         let reads = reads
             .into_inner()
             .map_err(|_| BrewError::internal("read set poisoned"))?;
@@ -175,7 +175,7 @@ impl Transaction {
         }
         let shared = inner.publication.read().await;
         inner.check()?;
-        if let Some(row) = txn.get_key_value(&attempt).await.map_err(io)? {
+        if let Some(row) = txn.get_key_value(&decision_key).await.map_err(io)? {
             return codec::outcome(row, Some(&intent)).map(|d| (d, true));
         }
         let mut valid = true;
@@ -209,7 +209,8 @@ impl Transaction {
             txn.unmark_write([codec::LATEST]).map_err(io)?;
             txn.put(codec::LATEST, b"1").map_err(io)?;
             intent.push(1);
-            txn.put(attempt.as_slice(), intent.as_slice()).map_err(io)?;
+            txn.put(decision_key.as_slice(), intent.as_slice())
+                .map_err(io)?;
             if let Some(handle) = inner.publish(txn).await? {
                 return Ok((
                     Decision::Committed(codec::revision(handle.seqnum())?),
@@ -221,22 +222,22 @@ impl Transaction {
             txn.rollback()
         }
         // Persist rejection separately after discarding the failed data transaction.
-        // Another caller with this attempt may have committed in the meantime.
+        // Another caller with this transaction ID may have committed in the meantime.
         let reject = inner
             .db
             .begin(IsolationLevel::SerializableSnapshot)
             .map_err(io)?;
-        if reject.get(&attempt).await.map_err(io)?.is_none() {
+        if reject.get(&decision_key).await.map_err(io)?.is_none() {
             intent.push(0);
             reject
-                .put(attempt.as_slice(), intent.as_slice())
+                .put(decision_key.as_slice(), intent.as_slice())
                 .map_err(io)?;
             if inner.publish(reject).await?.is_some() {
                 return Ok((Decision::Conflict, false));
             }
             intent.pop();
         }
-        // A racing attempt won. Wait for admitted publishers before using its decision.
+        // A racing commit won. Wait for admitted publishers before using its decision.
         drop(shared);
         let snapshot = {
             let _exclusive = inner.publication.write().await;
@@ -244,10 +245,10 @@ impl Transaction {
             inner.db.snapshot().map_err(io)?
         };
         let row = snapshot
-            .get_key_value(attempt)
+            .get_key_value(decision_key)
             .await
             .map_err(io)?
-            .ok_or_else(|| BrewError::io_error("attempt unresolved"))?;
+            .ok_or_else(|| BrewError::io_error("transaction unresolved"))?;
         codec::outcome(row, Some(&intent)).map(|d| (d, true))
     }
 }
@@ -296,7 +297,7 @@ impl LedgerRead for Transaction {
         Box::pin(self.inner.metrics.observe(Operation::Get, async move {
             self.inner.check()?;
             codec::validate(key)?;
-            if self.attempt.is_some() {
+            if self.txn_id.is_some() {
                 self.reads()?.keys.insert(key.clone());
             }
             match self.ops.get(key) {

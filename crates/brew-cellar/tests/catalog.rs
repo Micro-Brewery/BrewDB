@@ -1,6 +1,6 @@
 //! In-process contract fixture. One mutex models the atomic publication point.
 use brew_cellar::*;
-use brew_common::{AttemptId, BrewError, BrewResult, ErrorKind, Field, LogicalType};
+use brew_common::{BrewError, BrewResult, ErrorKind, Field, LogicalType};
 use std::collections::{BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -49,7 +49,7 @@ struct Store {
     versions: HashMap<TableId, Vec<Arc<TableState>>>,
     water: HashMap<TableId, u64>,
     fail_lookup: bool,
-    decisions: HashMap<AttemptId, (Change, CommitStatus)>,
+    decisions: HashMap<TxnId, (Change, CommitStatus)>,
 }
 
 fn conflict() -> BrewError {
@@ -57,13 +57,13 @@ fn conflict() -> BrewError {
 }
 
 impl Store {
-    fn change(&mut self, attempt: AttemptId, change: Change) -> BrewResult<()> {
-        if attempt.is_nil() {
-            return Err(BrewError::invalid_input("nil attempt"));
+    fn change(&mut self, txn_id: TxnId, change: Change) -> BrewResult<()> {
+        if txn_id.is_nil() {
+            return Err(BrewError::invalid_input("nil transaction ID"));
         }
-        if let Some((original, result)) = self.decisions.get(&attempt) {
+        if let Some((original, result)) = self.decisions.get(&txn_id) {
             if *original != change {
-                return Err(BrewError::invalid_input("attempt reused"));
+                return Err(BrewError::invalid_input("transaction ID reused"));
             }
             return match result {
                 CommitStatus::Committed => Ok(()),
@@ -77,7 +77,7 @@ impl Store {
         } else {
             CommitStatus::Aborted
         };
-        self.decisions.insert(attempt, (change, decision));
+        self.decisions.insert(txn_id, (change, decision));
         outcome
     }
 
@@ -162,24 +162,24 @@ impl Store {
 struct Fixture(Mutex<Store>, std::sync::atomic::AtomicBool);
 
 impl Fixture {
-    fn ddl(&self, attempt: AttemptId, change: Change) -> CatalogFuture<'_, ()> {
-        Box::pin(async move { self.0.lock().unwrap().change(attempt, change) })
+    fn ddl(&self, txn_id: TxnId, change: Change) -> CatalogFuture<'_, ()> {
+        Box::pin(async move { self.0.lock().unwrap().change(txn_id, change) })
     }
 }
 
 impl CellarCatalog for Fixture {
-    fn create_namespace(&self, ident: NamespaceIdent, a: AttemptId) -> CatalogFuture<'_, ()> {
+    fn create_namespace(&self, ident: NamespaceIdent, a: TxnId) -> CatalogFuture<'_, ()> {
         self.ddl(a, Change::Namespace(None, Some(ident)))
     }
     fn rename_namespace(
         &self,
         from: NamespaceIdent,
         to: NamespaceIdent,
-        a: AttemptId,
+        a: TxnId,
     ) -> CatalogFuture<'_, ()> {
         self.ddl(a, Change::Namespace(Some(from), Some(to)))
     }
-    fn drop_namespace(&self, ident: NamespaceIdent, a: AttemptId) -> CatalogFuture<'_, ()> {
+    fn drop_namespace(&self, ident: NamespaceIdent, a: TxnId) -> CatalogFuture<'_, ()> {
         self.ddl(a, Change::Namespace(Some(ident), None))
     }
     fn get_namespace(&self, ident: NamespaceIdent) -> CatalogFuture<'_, NamespaceIdent> {
@@ -213,7 +213,7 @@ impl CellarCatalog for Fixture {
         &self,
         ident: TableIdent,
         metadata: TableMetadata,
-        a: AttemptId,
+        a: TxnId,
     ) -> CatalogFuture<'_, TableId> {
         Box::pin(async move {
             let id = metadata.table_id();
@@ -256,16 +256,11 @@ impl CellarCatalog for Fixture {
         from: TableIdent,
         to: TableIdent,
         expected: TableId,
-        a: AttemptId,
+        a: TxnId,
     ) -> CatalogFuture<'_, ()> {
         self.ddl(a, Change::Table(Some(from), Some(to), expected, None))
     }
-    fn drop_table(
-        &self,
-        ident: TableIdent,
-        expected: TableId,
-        a: AttemptId,
-    ) -> CatalogFuture<'_, ()> {
+    fn drop_table(&self, ident: TableIdent, expected: TableId, a: TxnId) -> CatalogFuture<'_, ()> {
         self.ddl(a, Change::Table(Some(ident), None, expected, None))
     }
     fn load_snapshot(
@@ -288,15 +283,15 @@ impl CellarCatalog for Fixture {
     }
     fn commit_many(&self, commits: Vec<Commit>) -> CatalogFuture<'_, Vec<Snapshot>> {
         Box::pin(async move {
-            let attempt = commits
+            let txn_id = commits
                 .first()
                 .ok_or_else(|| BrewError::invalid_input("empty"))?
-                .attempt_id;
-            if commits.iter().any(|c| c.attempt_id != attempt) {
-                return Err(BrewError::invalid_input("mixed attempts"));
+                .txn_id;
+            if commits.iter().any(|c| c.txn_id != txn_id) {
+                return Err(BrewError::invalid_input("mixed transaction IDs"));
             }
             let mut db = self.0.lock().unwrap();
-            db.change(attempt, Change::Data(commits.clone()))?;
+            db.change(txn_id, Change::Data(commits.clone()))?;
             if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 // The commit is durable, but the response lost its snapshot.
                 return Ok(Vec::new());
@@ -307,7 +302,7 @@ impl CellarCatalog for Fixture {
                 .collect()
         })
     }
-    fn resolve(&self, a: AttemptId) -> CatalogFuture<'_, CommitStatus> {
+    fn resolve(&self, a: TxnId) -> CatalogFuture<'_, CommitStatus> {
         Box::pin(async move {
             let db = self.0.lock().unwrap();
             if db.fail_lookup {
@@ -374,23 +369,17 @@ fn ns(parts: &[&str]) -> NamespaceIdent {
 
 fn table(catalog: Arc<dyn CellarCatalog>, name: &str) -> Table {
     let ident = TableIdent::new(ns(&["db"]), name.into()).unwrap();
-    run(Table::create(
-        catalog,
-        ident,
-        metadata(),
-        AttemptId::new_v7(),
-    ))
-    .unwrap()
+    run(Table::create(catalog, ident, metadata(), TxnId::new_v7())).unwrap()
 }
 
-fn edit(t: &Table, number: u64, a: AttemptId) -> Commit {
+fn edit(t: &Table, number: u64, a: TxnId) -> Commit {
     let snapshot = run(t.snapshot()).unwrap();
     let mut next = snapshot.metadata().parts().clone();
     next.last_column_id = ColumnId::new(1 + number as u32);
     Commit {
         table_id: t.id(),
         number: CommitNumber::new(number),
-        attempt_id: a,
+        txn_id: a,
         seq_high_water: SequenceNumber::ZERO,
         actions: vec![Action::SetMetadata(Arc::new(
             TableMetadata::try_new(next).unwrap(),
@@ -400,14 +389,14 @@ fn edit(t: &Table, number: u64, a: AttemptId) -> Commit {
 
 fn setup() -> Arc<Fixture> {
     let db = Arc::new(Fixture::default());
-    run(db.create_namespace(ns(&["db"]), AttemptId::new_v7())).unwrap();
+    run(db.create_namespace(ns(&["db"]), TxnId::new_v7())).unwrap();
     db
 }
 
 #[test]
 fn names_preserve_component_boundaries_and_handles_follow_ids() {
     let db = setup();
-    let a = AttemptId::new_v7;
+    let a = TxnId::new_v7;
     assert!(NamespaceIdent::new(vec![]).is_err());
     for bad in ["", "  ", "a\0b"] {
         assert!(NamespaceIdent::new(vec!["db".into(), bad.into()]).is_err());
@@ -435,7 +424,7 @@ fn names_preserve_component_boundaries_and_handles_follow_ids() {
             db.clone(),
             name.clone(),
             metadata(),
-            AttemptId::nil()
+            TxnId::nil()
         ))
         .is_err()
     );
@@ -478,7 +467,7 @@ fn names_preserve_component_boundaries_and_handles_follow_ids() {
 fn uncertain_reply_resolves_to_original_version_and_ranges_never_rewind() {
     let db = setup();
     let t = table(db.clone(), "t");
-    let a = AttemptId::new_v7();
+    let a = TxnId::new_v7();
     let first = edit(&t, 1, a);
     assert_eq!(run(db.resolve(a)).unwrap(), CommitStatus::Unknown);
     let initial = run(t.snapshot()).unwrap();
@@ -487,12 +476,16 @@ fn uncertain_reply_resolves_to_original_version_and_ranges_never_rewind() {
     db.1.store(true, std::sync::atomic::Ordering::SeqCst);
     let lost = run(t.commit(first.clone())).err().unwrap();
     assert_eq!(lost.kind(), ErrorKind::CommitOutcomeUnknown);
-    assert_eq!(lost.metadata().attempt_id, Some(a));
+    let recovered = TxnId::from_u128(lost.metadata().txn_id.unwrap());
+    assert_eq!(recovered, a);
     db.0.lock().unwrap().fail_lookup = true;
-    assert_eq!(run(db.resolve(a)).unwrap_err().kind(), ErrorKind::IoError);
+    assert_eq!(
+        run(db.resolve(recovered)).unwrap_err().kind(),
+        ErrorKind::IoError
+    );
     db.0.lock().unwrap().fail_lookup = false;
-    assert_eq!(run(db.resolve(a)).unwrap(), CommitStatus::Committed);
-    run(t.commit(edit(&t, 2, AttemptId::new_v7()))).unwrap();
+    assert_eq!(run(db.resolve(recovered)).unwrap(), CommitStatus::Committed);
+    run(t.commit(edit(&t, 2, TxnId::new_v7()))).unwrap();
     assert_eq!(run(t.commit(first)).unwrap().commit().get(), 1);
     assert!(run(t.commit(edit(&t, 3, a))).is_err());
     assert_eq!(run(t.snapshot()).unwrap().commit().get(), 2);
@@ -522,7 +515,7 @@ fn competing_expected_versions_have_one_winner() {
     let t = table(setup(), "race");
     let barrier = std::sync::Barrier::new(2);
     let compete = || {
-        let c = edit(&t, 1, AttemptId::new_v7());
+        let c = edit(&t, 1, TxnId::new_v7());
         barrier.wait();
         run(t.commit(c)).map(|s| s.commit()).map_err(|e| e.kind())
     };
@@ -535,18 +528,18 @@ fn competing_expected_versions_have_one_winner() {
 }
 
 #[test]
-fn shared_attempt_publishes_all_tables_or_none() {
+fn shared_txn_id_publishes_all_tables_or_none() {
     let db: Arc<dyn CellarCatalog> = setup();
     let left = table(db.clone(), "left");
     let right = table(db.clone(), "right");
-    let a = AttemptId::new_v7();
+    let a = TxnId::new_v7();
     assert!(run(db.commit_many(vec![])).is_err());
-    let repeat = edit(&left, 1, AttemptId::new_v7());
+    let repeat = edit(&left, 1, TxnId::new_v7());
     assert!(run(db.commit_many(vec![repeat.clone(), repeat])).is_err());
     assert!(
         run(db.commit_many(vec![
-            edit(&left, 1, AttemptId::new_v7()),
-            edit(&right, 1, AttemptId::new_v7())
+            edit(&left, 1, TxnId::new_v7()),
+            edit(&right, 1, TxnId::new_v7())
         ]))
         .is_err()
     );
@@ -564,7 +557,7 @@ fn shared_attempt_publishes_all_tables_or_none() {
     for id in [left.id(), right.id()] {
         assert_eq!(pinned.get(id).unwrap().commit().get(), 1);
     }
-    let failed = AttemptId::new_v7();
+    let failed = TxnId::new_v7();
     assert!(run(db.commit_many(vec![edit(&left, 2, failed), edit(&right, 1, failed)])).is_err());
     assert_eq!(run(db.resolve(failed)).unwrap(), CommitStatus::Aborted);
     assert_eq!(run(db.resolve(a)).unwrap(), CommitStatus::Committed);

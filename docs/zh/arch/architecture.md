@@ -220,7 +220,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
    - 跨表依次写 `intent` → 各表 `Prepare` → `create-if-absent` `decision`（60 s 协调者截止时限）→ 各表 `Resolve`（将决策写入表日志，读者永不读 `decision`）→ 先删 `intent` 后删 `decision`。
 3. **确认成功（I2）**：**仅在覆盖该变更的 Head CAS（或跨表 `intent` 尚存时确认的 `Commit` 决策）成功后**才向客户端确认 `COMMIT` 或确认流式源位点。后台异步封批并每 8 批写检查点。
 
-任何失败 CAS（含 `412`）均具歧义，必须经 `attempt_id` + `PreparedAttempt` 从 Head 裁决（`accepted`/`rejected`/`unresolved`），未确认 `rejected` 前严禁发送新 attempt；未知结果在后台以新租约代际接管收敛，并在写节点阻塞该表目录读最多 `READ_BACK_WAIT = 1 min`（详见 [ledger-txn.md](../design/ledger-txn.md) 第 4.5 节）。
+任何失败 CAS（含 `412`）均具歧义，必须经 `cas_nonce` + `PreparedAttempt` 从 Head 裁决（`accepted`/`rejected`/`unresolved`），未确认 `rejected` 前严禁发送新 attempt；未知结果在后台以新租约代际接管收敛，并在写节点阻塞该表目录读最多 `READ_BACK_WAIT = 1 min`（详见 [ledger-txn.md](../design/ledger-txn.md) 第 4.5 节）。
 
 ### 会话状态与事务收尾
 

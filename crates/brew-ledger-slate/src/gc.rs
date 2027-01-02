@@ -15,11 +15,11 @@ pub(super) fn options() -> GarbageCollectorOptions {
 #[cfg(test)]
 mod tests {
     use crate::{SlateLedger, fs::SlateFileSystem, io, settings};
-    use brew_common::{AttemptId, BrewResult};
+    use brew_common::BrewResult;
     use brew_filesystem::{
         FileId, FileSystem, FsCapabilities, LocalFileSystem, MemoryFileSystem, Object, ObjectMeta,
     };
-    use brew_ledger::{Decision, Key, Ledger, LedgerRead, Namespace, Revision, WriteOp};
+    use brew_ledger::{Decision, Key, Ledger, LedgerRead, Namespace, Revision, TxnId, WriteOp};
     use slatedb::{
         Db,
         admin::Admin,
@@ -105,8 +105,8 @@ mod tests {
         let mut previous = 0u64;
         // First pass creates the boundary. The second must conditionally advance it.
         for n in [1u8, 2] {
-            let attempt = AttemptId::from_u128(n.into());
-            let mut tx = db.begin(attempt).await?;
+            let txn_id = TxnId::from_u128(n.into());
+            let mut tx = db.begin(txn_id).await?;
             tx.apply(
                 key.clone(),
                 WriteOp::Put {
@@ -132,7 +132,7 @@ mod tests {
             assert!(current > previous);
             previous = current;
             db = SlateLedger::open(fs.clone(), &prefix).await?;
-            assert_eq!(db.decision(attempt).await?, Some(Decision::Committed(rev)));
+            assert_eq!(db.decision(txn_id).await?, Some(Decision::Committed(rev)));
             let record = db.get(&key).await?.ok_or("lost live record")?;
             assert_eq!(record.revision, revision);
             assert_eq!(record.value, [n]);
@@ -217,7 +217,7 @@ mod tests {
         let result = run(Duration::from_secs(90), async {
             let fs = Arc::new(LocalFileSystem::at(&root).await?);
             let db = SlateLedger::create(fs.clone(), "ledger").await?;
-            let id = AttemptId::from_u128(1);
+            let id = TxnId::from_u128(1);
             let key = Key {
                 namespace: Namespace::System,
                 key: vec![1],
@@ -464,7 +464,7 @@ mod tests {
         assert!(!fences.is_empty());
         let mut pinned = None;
         let mut first_ssts = Vec::new();
-        let conflict_id = AttemptId::from_u128(5);
+        let conflict_id = TxnId::from_u128(5);
         let first_key = Key {
             namespace: Namespace::System,
             key: vec![1],
@@ -473,10 +473,10 @@ mod tests {
             expected: None,
             value: vec![1],
         };
-        let mut expected: Vec<(AttemptId, Key, Revision)> = Vec::new();
+        let mut expected: Vec<(TxnId, Key, Revision)> = Vec::new();
         // A separate L0 SST per commit triggers the native size-tiered scheduler.
         for index in 1..=4u8 {
-            let id = AttemptId::from_u128(index.into());
+            let id = TxnId::from_u128(index.into());
             let key = Key {
                 namespace: Namespace::System,
                 key: vec![index],

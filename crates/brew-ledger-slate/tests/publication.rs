@@ -1,7 +1,6 @@
 //! Stop a WAL write or an ownership acknowledgement at a controlled boundary.
-use brew_common::AttemptId;
 use brew_filesystem::{FileSystem, FsCapabilities, MemoryFileSystem, Object, ObjectMeta};
-use brew_ledger::{Decision, Key, Ledger, LedgerRead, Namespace, ScanOptions, WriteOp};
+use brew_ledger::{Decision, Key, Ledger, LedgerRead, Namespace, ScanOptions, TxnId, WriteOp};
 use brew_ledger_slate::SlateLedger;
 use std::{
     io::Result,
@@ -117,7 +116,7 @@ async fn exercise() {
         .await
         .unwrap();
     let prior = db.snapshot().await.unwrap();
-    let id = AttemptId::from_u128(11);
+    let id = TxnId::from_u128(11);
     let key = Key {
         namespace: Namespace::System,
         key: b"key".to_vec(),
@@ -195,7 +194,7 @@ fn stalled_open_cannot_fence_its_successor() {
         fs.resume.notify_one();
         assert!(opener.await.unwrap().is_err());
         assert!(SlateLedger::open(fs.clone(), "delayed").await.is_err());
-        let id = AttemptId::from_u128(12);
+        let id = TxnId::from_u128(12);
         let mut tx = successor.begin(id).await.unwrap();
         tx.apply(
             Key {
@@ -222,7 +221,7 @@ fn takeover_fences_a_stalled_wal_writer() {
     run(async {
         let fs = store(false).await;
         let first = SlateLedger::create(fs.clone(), "walrace").await.unwrap();
-        let id = AttemptId::from_u128(13);
+        let id = TxnId::from_u128(13);
         let key = Key {
             namespace: Namespace::System,
             key: b"pending".to_vec(),
@@ -274,7 +273,7 @@ fn owner_requests_are_limited_to_writer_lifecycle() {
         };
         let mut expected = None;
         for i in 1..=4 {
-            let id = AttemptId::from_u128(i);
+            let id = TxnId::from_u128(i);
             let mut tx = ledger.begin(id).await.unwrap();
             assert_eq!(
                 tx.get(&key).await.unwrap().and_then(|r| r.revision),
@@ -318,7 +317,7 @@ fn takeover_recovers_commit_acknowledged_after_owner_cas() {
         // compare_and_swap has persisted OWNER but the new writer has not
         // received its tag yet, so it cannot have claimed the SlateDB epoch.
         fs.entered.notified().await;
-        let id = AttemptId::from_u128(14);
+        let id = TxnId::from_u128(14);
         let key = Key {
             namespace: Namespace::System,
             key: b"acknowledged".to_vec(),
@@ -339,7 +338,7 @@ fn takeover_recovers_commit_acknowledged_after_owner_cas() {
         let record = first.get(&key).await.unwrap().unwrap();
         assert_eq!(record.revision, Some(revision));
         assert_eq!(record.value, [4]);
-        let rejected = AttemptId::from_u128(15);
+        let rejected = TxnId::from_u128(15);
         let mut stale = first.begin(rejected).await.unwrap();
         stale.apply(key.clone(), WriteOp::Delete(revision)).unwrap();
         fs.resume.notify_one();

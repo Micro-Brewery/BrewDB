@@ -55,7 +55,7 @@ async fn open(root: &Path) -> Result<Db> {
 async fn verify_pair(db: &Db) -> Result<u64> {
     let durable = ReadOptions::new().with_durability_filter(DurabilityLevel::Remote);
     let mut seq = None;
-    for (key, expected) in [("record", "value"), ("attempt", "committed")] {
+    for (key, expected) in [("record", "value"), ("decision", "committed")] {
         let entry = db.get_key_value_with_options(key, &durable).await?.unwrap();
         assert_eq!(entry.value, expected);
         assert_eq!(entry.seq, *seq.get_or_insert(entry.seq));
@@ -72,10 +72,10 @@ fn durable_pair_survives_writer_exit() -> Result {
             let db = open(&env::current_dir()?).await?;
             let txn = db.begin(SerializableSnapshot)?;
             txn.put("record", "value")?;
-            txn.put("attempt", "committed")?;
+            txn.put("decision", "committed")?;
             let handle = txn.commit().await?.unwrap();
             let durable = ReadOptions::new().with_durability_filter(DurabilityLevel::Remote);
-            for key in ["record", "attempt"] {
+            for key in ["record", "decision"] {
                 assert!(db.get(key).await?.is_some());
                 assert!(db.get_with_options(key, &durable).await?.is_none());
             }

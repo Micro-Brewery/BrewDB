@@ -9,11 +9,11 @@ use brew_common::metrics::MetricsRegistry;
 use brew_ledger::metrics::{LedgerMetrics, Operation};
 use writer::Writer;
 
-use brew_common::{AttemptId, BrewError, BrewResult};
+use brew_common::{BrewError, BrewResult};
 use brew_filesystem::FileSystem;
 use brew_ledger::{
     Decision, Key, Ledger, LedgerFuture, LedgerRead, LedgerTransaction, Record, Revision,
-    ScanOptions, ScanResult,
+    ScanOptions, ScanResult, TxnId,
 };
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
@@ -90,7 +90,7 @@ impl SlateLedger {
     ///
     /// Stop routing requests to the old instance before using the successor.
     /// The old handle can serve stale reads until SlateDB observes the fence.
-    /// Resolve outstanding attempts on the returned handle.
+    /// Resolve outstanding transactions on the returned handle.
     pub async fn takeover(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
         Self::connect(fs, prefix, false, true, settings(), None).await
     }
@@ -167,7 +167,7 @@ impl SlateLedger {
                 return Err(BrewError::invalid_input("Ledger prefix not empty"));
             }
             let mut id = codec::FORMAT.to_vec();
-            id.extend(AttemptId::new_v7().to_bytes());
+            id.extend(brew_common::id::generate_uuid_v7_u128().to_be_bytes());
             store
                 .put_opts(&marker, id.clone().into(), PutMode::Create.into())
                 .await
@@ -252,11 +252,11 @@ impl SlateLedger {
         self.0.db.begin(isolation).map_err(io)
     }
 
-    async fn view(&self, attempt: Option<AttemptId>) -> BrewResult<Transaction> {
+    async fn view(&self, txn_id: Option<TxnId>) -> BrewResult<Transaction> {
         let (txn, snapshot) = {
             let _guard = self.0.publication.write().await;
             self.0.check()?;
-            let isolation = if attempt.is_some() {
+            let isolation = if txn_id.is_some() {
                 IsolationLevel::SerializableSnapshot
             } else {
                 IsolationLevel::Snapshot
@@ -273,7 +273,7 @@ impl SlateLedger {
             .map_err(io)?
             .map(|row| codec::revision(row.seq))
             .transpose()?;
-        Ok(Transaction::new(self.0.clone(), txn, attempt, revision))
+        Ok(Transaction::new(self.0.clone(), txn, txn_id, revision))
     }
 }
 
@@ -319,21 +319,21 @@ impl Ledger for SlateLedger {
             Ok(Box::new(view) as Box<dyn LedgerRead>)
         }))
     }
-    fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
+    fn begin(&self, txn_id: TxnId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
         Box::pin(self.0.metrics.observe(Operation::Begin, async move {
-            if attempt.is_nil() {
-                return Err(BrewError::invalid_input("nil attempt"));
+            if txn_id.is_nil() {
+                return Err(BrewError::invalid_input("nil transaction ID"));
             }
-            let mut view = self.view(Some(attempt)).await?;
+            let mut view = self.view(Some(txn_id)).await?;
             view.active = Some(self.0.metrics.active(true));
             Ok(Box::new(view) as Box<dyn LedgerTransaction>)
         }))
     }
-    fn decision(&self, id: AttemptId) -> LedgerFuture<'_, Option<Decision>> {
+    fn decision(&self, id: TxnId) -> LedgerFuture<'_, Option<Decision>> {
         Box::pin(self.0.metrics.observe(Operation::Decision, async move {
             self.pin(IsolationLevel::Snapshot)
                 .await?
-                .get_key_value(codec::attempt_key(id))
+                .get_key_value(codec::decision_key(id))
                 .await
                 .map_err(io)?
                 .map(|row| codec::outcome(row, None))

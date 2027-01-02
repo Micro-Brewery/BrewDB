@@ -1,8 +1,8 @@
 //! Exercise the public Ledger API against independent in-memory instances.
-use brew_common::{AttemptId, DatabaseId};
+use brew_common::DatabaseId;
 use brew_ledger::{
     Decision, Key, Ledger, LedgerRead, LedgerTransaction, MemoryLedger, Namespace, Record,
-    Revision, ScanOptions, ScanResult, WriteOp,
+    Revision, ScanOptions, ScanResult, TxnId, WriteOp,
 };
 use std::{
     num::NonZeroU64,
@@ -53,12 +53,12 @@ fn cancellation_and_lost_reply_through_dyn_ledger() {
     );
 }
 
-type Input = (AttemptId, Vec<(Key, WriteOp)>);
+type Input = (TxnId, Vec<(Key, WriteOp)>);
 fn batch(id: u128, ops: Vec<(Key, WriteOp)>) -> Input {
-    (AttemptId::from_u128(id), ops)
+    (TxnId::from_u128(id), ops)
 }
 fn begin(db: &dyn Ledger, id: u128) -> Box<dyn LedgerTransaction> {
-    ready(db.begin(AttemptId::from_u128(id))).unwrap()
+    ready(db.begin(TxnId::from_u128(id))).unwrap()
 }
 fn stage(db: &dyn Ledger, input: &Input) -> Box<dyn LedgerTransaction> {
     let mut txn = ready(db.begin(input.0)).unwrap();
@@ -125,7 +125,7 @@ fn canonical_batches_reject_ambiguous_writes() {
         assert!(ready(txn.commit()).is_err());
         assert_eq!(ready(db.revision()).unwrap(), None);
     }
-    assert!(ready(db.begin(AttemptId::nil())).is_err());
+    assert!(ready(db.begin(TxnId::nil())).is_err());
     let first = write(&db, &seed()).unwrap();
     assert_eq!(
         write(&db, &batch(1, seed().1.into_iter().rev().collect())).unwrap(),
@@ -180,7 +180,7 @@ fn stale_put_and_delete_cannot_target_a_recreated_key() {
     let db = MemoryLedger::new();
     write(&db, &seed()).unwrap();
     let old = ready(db.snapshot()).unwrap();
-    for (attempt, op, expected) in [
+    for (txn_id, op, expected) in [
         (2, insert(), Decision::Conflict),
         (3, WriteOp::Delete(rev(1)), Decision::Committed(rev(2))),
         (4, update_at(rev(1), 9), Decision::Conflict),
@@ -189,7 +189,7 @@ fn stale_put_and_delete_cannot_target_a_recreated_key() {
         (7, WriteOp::Delete(rev(1)), Decision::Conflict),
     ] {
         assert_eq!(
-            write(&db, &batch(attempt, vec![(catalog(), op)])).unwrap(),
+            write(&db, &batch(txn_id, vec![(catalog(), op)])).unwrap(),
             expected
         );
     }
@@ -198,7 +198,7 @@ fn stale_put_and_delete_cannot_target_a_recreated_key() {
 }
 
 #[test]
-fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
+fn rejected_transaction_stays_rejected_when_precondition_becomes_true() {
     let db = MemoryLedger::default();
     let ops = vec![
         (catalog(), WriteOp::Check(Some(rev(1)))),
@@ -252,10 +252,7 @@ fn one_winner_per_revision() {
             assert_eq!(revision, rev(2));
             assert_eq!(ready(db.get(&managed())).unwrap(), record(2, id as u8));
         }
-        assert_eq!(
-            ready(db.decision(AttemptId::from_u128(id))).unwrap(),
-            Some(d)
-        );
+        assert_eq!(ready(db.decision(TxnId::from_u128(id))).unwrap(), Some(d));
     }
 }
 
@@ -430,7 +427,7 @@ fn instances_own_their_records_and_decisions() {
     assert_eq!(ready(b.revision()).unwrap(), None);
     assert_eq!(ready(b.get(&catalog())).unwrap(), None);
     assert_eq!(ready(b.decision(seed().0)).unwrap(), None);
-    // Reuse the attempt with different contents in another instance.
+    // Reuse the transaction ID with different contents in another instance.
     let other = batch(1, vec![(managed(), insert())]);
     assert_eq!(write(&b, &other).unwrap(), first);
     assert_eq!(ready(a.get(&managed())).unwrap(), record(1, 1));
@@ -543,7 +540,7 @@ fn overlay_merge_is_ordered_and_rollback_discards_everything() {
     );
     assert_eq!(ready(db.get(&a)).unwrap(), None);
     ready(txn.rollback()).unwrap();
-    assert_eq!(ready(db.decision(AttemptId::from_u128(2))).unwrap(), None);
+    assert_eq!(ready(db.decision(TxnId::from_u128(2))).unwrap(), None);
     assert_eq!(ready(db.get(&b)).unwrap(), record(1, 1));
     assert_eq!(ready(db.get(&c)).unwrap(), record(1, 1));
 }

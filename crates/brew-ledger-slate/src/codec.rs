@@ -1,6 +1,6 @@
 //! Ledger format v1. Key tags isolate bookkeeping from arbitrary application bytes.
-use brew_common::{AttemptId, BrewError, BrewResult};
-use brew_ledger::{Decision, Key, Namespace, Revision, WriteOp};
+use brew_common::{BrewError, BrewResult};
+use brew_ledger::{Decision, Key, Namespace, Revision, TxnId, WriteOp};
 use slatedb::KeyValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +17,7 @@ pub(super) fn revision(seq: u64) -> BrewResult<Revision> {
         .ok_or_else(|| BrewError::corruption("zero Ledger revision"))
 }
 
-pub(super) fn attempt_key(id: AttemptId) -> Vec<u8> {
+pub(super) fn decision_key(id: TxnId) -> Vec<u8> {
     let mut key = vec![1];
     key.extend(id.to_bytes());
     key
@@ -102,14 +102,31 @@ pub(super) fn intent(ops: &BTreeMap<Key, WriteOp>, reads: Reads) -> Vec<u8> {
 
 pub(super) fn outcome(row: KeyValue, expected: Option<&[u8]>) -> BrewResult<Decision> {
     let Some((&tag, intent)) = row.value.split_last() else {
-        return Err(BrewError::corruption("empty attempt"));
+        return Err(BrewError::corruption("empty decision"));
     };
     if expected.is_some_and(|bytes| bytes != intent) {
-        return Err(BrewError::invalid_input("attempt intent mismatch"));
+        return Err(BrewError::invalid_input("transaction intent mismatch"));
     }
     match tag {
         0 => Ok(Decision::Conflict),
         1 => Ok(Decision::Committed(revision(row.seq)?)),
         _ => Err(BrewError::corruption("invalid decision")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_v1_decision_key_preserves_prefix_and_uuid_byte_order() {
+        let id = TxnId::from_u128(0x0123_4567_89ab_7cde_8fab_cdef_0123_4567);
+        assert_eq!(
+            decision_key(id),
+            [
+                0x01, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0x7c, 0xde, 0x8f, 0xab, 0xcd, 0xef, 0x01,
+                0x23, 0x45, 0x67
+            ]
+        );
     }
 }

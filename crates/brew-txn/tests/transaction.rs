@@ -1,8 +1,8 @@
 //! Session semantics independent of any metadata or storage backend.
-use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId, ErrorKind, TxnId};
+use brew_common::{BrewError, BrewResult, DatabaseId, ErrorKind};
 use brew_txn::{
     Access::{PersistentWrite, Read, TemporaryWrite},
-    Decision, SessionState, Transaction, TransactionContext, TransactionManager, TxnFuture,
+    Decision, SessionState, Transaction, TransactionContext, TransactionManager, TxnFuture, TxnId,
     TxnState,
 };
 use std::{
@@ -65,12 +65,12 @@ impl TransactionManager for Probe {
         self.id
     }
 
-    fn begin(&self, _: TxnId, _: AttemptId) -> TxnFuture<'_, Box<dyn Transaction>> {
+    fn begin(&self, _: TxnId) -> TxnFuture<'_, Box<dyn Transaction>> {
         self.record("begin");
         Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn Transaction>) })
     }
 
-    fn resolve(&self, _: AttemptId) -> TxnFuture<'_, Option<Decision>> {
+    fn resolve(&self, _: TxnId) -> TxnFuture<'_, Option<Decision>> {
         panic!("a known result needs no resolution")
     }
 }
@@ -81,7 +81,7 @@ impl Transaction for Probe {
             self.record("commit");
             tokio::task::yield_now().await;
             if let Some(kind) = self.commit_error {
-                return Err(BrewError::new(kind, "commit failed"));
+                return Err(BrewError::new(kind, "commit failed").with_txn_id(42));
             }
             self.record("published");
             Ok(())
@@ -204,9 +204,9 @@ fn dropped_autocommit_waiter_resumes_the_same_publication() -> BrewResult<()> {
         let db = Probe::new(1);
         ctx.begin_statement()?;
         ctx.transaction(&db, PersistentWrite).await?;
-        let attempt = ctx.attempt_id().unwrap();
+        let txn = ctx.txn_id().unwrap();
         assert!(ctx.begin_statement().is_err());
-        assert_eq!(ctx.attempt_id(), Some(attempt));
+        assert_eq!(ctx.txn_id(), Some(txn));
         drop_waiter(ctx.finish_statement(Ok(())));
         db.check(&["begin", "commit"]);
         assert_eq!(ctx.txn_state(), Some(TxnState::Committing));
@@ -216,7 +216,7 @@ fn dropped_autocommit_waiter_resumes_the_same_publication() -> BrewResult<()> {
         db.check(&["begin", "commit", "published"]);
         assert_eq!(ctx.state(), SessionState::Idle);
         assert_eq!(ctx.txn_state(), Some(TxnState::Committed));
-        assert_eq!(ctx.attempt_id(), Some(attempt));
+        assert_eq!(ctx.txn_id(), Some(txn));
         Ok(())
     })
 }
@@ -257,12 +257,17 @@ fn temporary_writes_wait_for_durable_success() -> BrewResult<()> {
             let err = ctx.finish_statement(Ok(())).await.unwrap_err();
             if terminal == TxnState::OutcomeUnknown {
                 assert_eq!(err.kind(), ErrorKind::CommitOutcomeUnknown);
-                assert_eq!(err.metadata().txn_id, ctx.txn_id());
-                assert_eq!(err.metadata().attempt_id, ctx.attempt_id());
                 assert_eq!(ctx.writer_id(), Some(writer.id));
             } else {
                 assert_eq!(err.kind(), kind);
             }
+            assert_eq!(err.metadata().txn_id, ctx.txn_id().map(TxnId::as_u128));
+            let source = err
+                .source_arc()
+                .unwrap()
+                .downcast_ref::<BrewError>()
+                .unwrap();
+            assert_eq!(source.metadata().txn_id, Some(42));
             assert_eq!(ctx.txn_state(), Some(terminal));
             assert_eq!(ctx.state(), SessionState::Idle);
             writer.check(&["begin", "commit"]);
