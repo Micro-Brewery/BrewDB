@@ -68,7 +68,7 @@ flowchart LR
         M26["M2.6 Mem-tier / 内联小写与 I16"]
         M27["M2.7 Deletion Vector 与 Coverage"]
         M28["M2.8 统计 / TTL / Compaction / REWRITE"]
-        M22["M2.2 Catalog models then BrewCatalog"]
+        M22["M2.2 Cellar encoding then Catalog and BrewCatalog"]
         M23["M2.3 Managed contract tests"]
         M21 --> M22 --> M23 --> M25
         M24 --> M25
@@ -162,14 +162,14 @@ flowchart LR
 
 ### 4.1 三层接口冻结策略
 
-1. **设计基线。** 以 [Workspace](design/workspace.md) 的目标依赖图和 [Catalog 契约](design/ledger-txn.md) 为准。M1.2 选择存储后端。M2.2 先确定 Catalog 语义，再设计 Ledger 映射。
+1. **设计基线。** 以 [Workspace](design/workspace.md) 的目标依赖图和 [Catalog 契约](design/ledger-txn.md) 为准。M1.2 选择存储后端。M2.2 先确定 Cellar 编码及 Catalog 语义，再设计 Ledger 映射。
 2. **Layer 0/1 跨并行流共享代码接口（M0 冻结）**：凡被多条并行工作流直接引用的公共类型、数据面与底层 Trait，均在 M0 一次性冻结为真实可编译 Rust 代码，零临时占位：
    - **`M0.1`（`brew-common` 及 LCA 边界归位）**：冻结纯 `std` 零外部依赖的 `DatabaseId`、`QueryId`、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、各目标 Crate 的 LCA 迁入契约与 8 条 CI 依赖护栏；
    - **`M0.2`（`brew-vector` 数据面）**：冻结 `VECTOR_SIZE = 8192`、三态 `Buffer<T>` 与 `BufferPin` 借用、`Validity`/`Live<'l>`、`Selection`、16B `StringView`、11 种 `#[non_exhaustive] Form`、物理 `Data`、无 Schema 热路径 `Chunk`（含 `validate_against(&brew_common::Schema)`）、`DictIdentity` 与最小构造，使 `brew-pipeline` 与 `brew-vortex` 自首日起直接面向真实类型编译；
    - **`M0.3`（`brew-runtime` / `brew-pipeline`）**：冻结 `WorkerPool`/`MemoryManager`/`BufferManager`/`IoManager` 资源底座 Trait 及 `Source`/`Operator`/`Sink`/`PipelineSchedule`/`TaskState`/`CancelToken` 执行骨架；
    - **`M0.4`（`brew-filesystem` Store C1–C9）**：冻结条件写存储原语 Trait（`put_immutable`/`If-Match` CAS/`probe_conditional_writes`）及 Store Contract（C1–C9）正/负例合规接口。
 3. **子系统对外边界接口（按阶段入口 Slice「契约 PR 先行」冻结）**：M1–M5 的中高层子系统不在 M0 过早锁死签名，而是在进入对应阶段入口 Slice 时强制以**「契约 PR 先行」**方式分两步推进：
-   - **第一步（契约 PR）**：首个小 PR 仅提交该子系统对外公开的 Rust Trait、核心结构体/枚举签名、`prost` Protobuf Schema、Wire 帧结构与错误码映射，附最小编译桩与注释，经跨模块评审合入后即成为下游并行流的稳定编译基线；
+   - **第一步（契约 PR）**：首个小 PR 仅提交该子系统对外公开的 Rust Trait、核心结构体/枚举签名、二进制布局、Wire 帧结构与错误码映射，附最小编译桩与注释，经跨模块评审合入后即成为下游并行流的稳定编译基线；
    - **第二步（实现与门禁 PR）**：在冻结签名之上填充内部算法实现、故障注入与自动化验收门禁；若后续确需调整跨 Crate 公开签名，必须以显式变更 PR 同步更新全部受影响调用方与对应 L2 设计文档。
 
 ### 4.2 全仓 23 成员核心 Rust 接口冻结阶段对照表
@@ -185,8 +185,8 @@ flowchart LR
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `TransactionManager`、`Transaction`、`MetaTransaction`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
-| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
+| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.2a`–`M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
+| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2e`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | SQL `Parser` 入口、不可变语句/表达式 `AST` 定义与词法/语法位置 `Span` 错误契约 |
@@ -287,7 +287,7 @@ flowchart LR
 - **M1.2c-3c** 接入指标并测量本地和对象存储的延迟、吞吐、恢复与请求放大。见[性能报告](../perf/6-ledger.md)。
   - **TODO · WAL 刷盘与发布锁优化**。保留当前持久确认和发布锁。后续在本地与 S3 对比默认刷盘间隔、短间隔和主动刷盘，记录提交 p99、吞吐和请求放大。缩短持锁时间前，验证 `durable_seq` 推进时已有快照和事务的读视图保持稳定，未持久化写入不可见，丢应答和接管后的决议可恢复。
 - **选型**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审后记录选型与限制。
-- **验收**：重开后键值、命名空间、版本和持久决议一致。标识损坏或格式不支持时拒绝打开，禁止静默初始化空库。数据库注册及索引延至 M2.2。
+- **验收**：重开后键值、命名空间、版本和持久决议一致。标识损坏或格式不支持时拒绝打开，禁止静默初始化空库。数据库注册及索引延至 M2.2f。
 
 #### `M1.3` · 条件事务、幂等提交与决议查询
 
@@ -298,7 +298,7 @@ flowchart LR
 #### `M1.4` · 事务协调与恢复
 
 - **前置依赖**：`M1.3`。在 `brew-txn` 定义事务参与方和会话状态边界，用 Ledger 集成测试验证事务生命周期，保持两个库的依赖独立。
-  - 每个会话持有独立的 `TransactionContext`。每笔 `MetaTransaction` 按需向 `TransactionManager` 获取并复用库内 `Transaction`。用 `SessionState` 与 `TxnState` 分别描述会话和单笔事务。M2.2 结合真实 DDL 提交路径再评估是否需要 `CommitParticipant`。
+  - 每个会话持有独立的 `TransactionContext`。每笔 `MetaTransaction` 按需向 `TransactionManager` 获取并复用库内 `Transaction`。用 `SessionState` 与 `TxnState` 分别描述会话和单笔事务。M2.2f 结合真实 DDL 提交路径再评估是否需要 `CommitParticipant`。
   - 执行 `cargo test -p brew-txn`。通过 `cargo tree -p brew-txn --edges normal` 确认 Ledger 仅用于测试。M3.4 再接入 Session。
 - **M1 验收**：验证多库读、单库持久写、第二持久写库拒绝及完整回滚、失败会话清理。进程重启后从决议恢复，未知结果不得报告回滚。此阶段无需对象 Head、Lease 或 2PC 文件。
 
@@ -315,10 +315,14 @@ flowchart LR
   - 运行 `cargo test --locked -p brew-cellar --test catalog` 和 `cargo test --locked -p brew-cellar --lib snapshot`。验证层级枚举、改名与同名重建、历史版本、冲突与应答丢失、多表原子性、Pin 生命周期和过期边界。测试适配器验证接口行为，M2.3 与 ON.5 复验真实持久化。 依赖规则 4 禁止 Cellar 直接或间接引入 `brew-txn`。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。
 
-#### `M2.2` · Catalog 逻辑模型与 BrewCatalog 持久化映射
+#### `M2.2` · Cellar 编码、Catalog 逻辑模型与 BrewCatalog 持久化映射
 
-- **M2.2a · 逻辑模型评审**。依赖 `M2.1`。在 `brew-catalog` 明确数据库、Schema、表和视图的身份、命名冲突、生命周期与事务可见性，区分持久注册和运行时挂载。先评审这些语义，再进入 M2.2b。
-- **M2.2b · 持久化映射**。依赖已评审的 M2.2a。设计注册记录、索引、编码、兼容性与条件更新。通过 Ledger 保存注册信息及托管 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议。不可变数据文件仍由文件系统保存。测试直接注入适配器，M3.4 接入 Engine。
+- **M2.2a · 表元数据编码**。依赖 `M2.1`。在 `brew-cellar` 实现 [TableMetadata](design/cellar.md#cellar-metadata) 的原生二进制格式，使用固定对象头、CRC32C 和按序排列的标签、长度与载荷。运行 `cargo test --locked -p brew-cellar`，验证固定字节样例、确定性往返、兼容性与损坏输入。
+- **M2.2b · 提交编码**。复用基础读写逻辑，为 Commit、Action 与批量 DataFile 设计专用布局。验证单文件和批量写入、动作顺序、替换分组和未知动作拒绝。
+- **M2.2c · 清单编码**。定义 ManifestRoot 目录和 ManifestLeaf 布局。验证随机定位、分区裁剪和原始位置对应的删除掩码。
+- **M2.2d · 检查点恢复**。编码检查点和不可变对象引用。比较完整回放与从检查点重放后缀的结果，拒绝损坏或缺失的引用。
+- **M2.2e · 逻辑模型评审**。依赖 `M2.2d`。在 `brew-catalog` 明确数据库、Schema、表和视图的身份、命名冲突、生命周期与事务可见性，区分持久注册和运行时挂载。先评审这些语义，再进入 M2.2f。
+- **M2.2f · 持久化映射**。依赖已评审的 M2.2e。设计注册记录、索引、编码、兼容性与条件更新。通过 Ledger 保存注册信息及托管 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议。不可变数据文件仍由文件系统保存。测试直接注入适配器，M3.4 接入 Engine。
   - Ledger 事务推进号段上界。托管清单根和叶由 Ledger 保存，验证并发预留、响应丢失、旧快照引用和崩溃恢复。
 - **注册验收**。重启后名称、ID 和版本一致。同名并发创建仅一方成功，删除重建获得新 ID，旧版本写入失败。拒绝损坏或不支持的注册格式。
 - **验收**：不启动独立 Catalog 即可创建库内命名空间、建表、演进 Schema、重命名、按版本加载和删除重建。重启并清空缓存后可恢复，不创建平行的 Head Log。
@@ -586,7 +590,7 @@ M2.3 通过后可以启动。以下五项沿用原有的独立协议验收。ON.
 - **涉及 Crate**：`brew-cellar`。
 - **前置依赖**：`M0.4`、`M2.3`。
 - **核心交付内容**（依据 [ledger-txn.md](design/ledger-txn.md) 第 3–4.4 节）：
-  - 定义 `head`、Record、`wal/` Batch 的 `prost` Protobuf Schema（禁 `map`、禁浮点、单次编码原字节拷贝、20 位零填充提交号、表级 `format` + `features` 含 `newest-payload`）；
+  - 定义 `head`、Record、`wal/` Batch 的 二进制布局（条目有序、禁浮点、单次编码原字节拷贝、20 位零填充提交号、表级 `format` + `features` 含 `newest-payload`）；
   - 实现协议常量校验与预算约束：`H = 128 KiB`、`B = 64 KiB`、`K = 64`、`R = 32 KiB`（`> 16 KiB` 溢出至 `records/<commit>-<attempt>` + BLAKE3）、`newest_payload <= 4 MiB`、批索引上限 `1,024`、`R <= B` 且 `H >= B + R + M`；
   - 实现载荷透明的 `Writer`、`Reader`、`Writer::prepare_group` Group Commit、6 条 Copy Rule 确定性切分与后台封批（Sealer），确保绝不在 Head CAS 成功前确认提交（I1、I2）。
 - **强制自动化验收门禁**（[ledger-txn.md](design/ledger-txn.md) 第 10.2 节第 2 项）：

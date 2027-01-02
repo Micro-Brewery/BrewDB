@@ -164,6 +164,40 @@ M2.1a implements [table definitions](../../../crates/brew-cellar/src/table_metad
 - `DataFile` identifies a file by table-local `FileSeq` and its physical generation by `GenerationId`. Multiple appends and small-file merges may share a generation. Partition values follow field order. The write path will define their encoding.
 - `TableState` shares an `Arc<TableMetadata>` and tracks the commit, sequence high-water mark and file set. A query's `Snapshot` pins one `Arc<TableState>` identified by `(TableId, CommitNumber)`. It can include the current generation and protected file groups. The transaction coordinates pins across tables.
 
+### TableMetadata v1 encoding
+
+M2.2a encodes one immutable table definition. The [golden fixture](../../../crates/brew-cellar/tests/encoding.rs) fixes the bytes independently of the encoder. The catalog supplies storage and atomic publication. The object carries no snapshot, transaction, path or lease.
+
+The 16-byte header holds ASCII `CLLR`, kind 1 and encoding version 1 (one byte each), header length 16 (u16), body length (u32) and CRC32C (u32). The checksum covers bytes 0–11 followed by the entire body. All fixed-width integers are little-endian. A UUID uses its 16 bytes in canonical UUID order. The table format version and feature requirements evolve independently of this encoding version.
+
+The body starts with the table UUID and five u32 values in order — format version, current schema ID, last column ID, default partition spec ID and default sort order ID. Sections follow immediately until the exact end of the body. Each section has a u16 tag, a byte length and a payload. The high tag bit marks a required section. The low 15 bits are strictly increasing nonzero IDs. All known v1 sections set the high bit. Omit section 6 when TTL is absent. Encode all other sections, even empty collections.
+
+Lengths and element counts use shortest-form unsigned LEB128 (u32). Strings contain a byte length followed by UTF-8. Sequences start with their element count. Booleans use one byte, 0 or 1. IDs inside sections use u32. Sets and property keys are ordered by UTF-8 bytes without duplicates.
+
+| ID | Payload |
+| --- | --- |
+| 1 | Reader feature strings, then writer feature strings, each a sequence |
+| 2 | Schemas in version order, each with ID and a sequence of columns (ID, field) |
+| 3 | Primary key column IDs in key order |
+| 4 | Partition specs, each with ID and a sequence of source column IDs paired with transforms |
+| 5 | Sort orders, each with ID and a sequence of (source column ID, descending, nulls first) |
+| 6 | Timestamp column ID and retention in milliseconds (u64) |
+| 7 | Sequence of property key and value string pairs |
+
+```text
+type 0..7    Null Bool Int8 Int16 Int32 Int64 Int128 UInt8
+     8..15   UInt16 UInt32 UInt64 Float32 Float64 Decimal128 Date32 Time64
+     16..23  Timestamp Interval Uuid Utf8 Binary FixedSizeBinary List Struct
+time 0..3    Second Millisecond Microsecond Nanosecond
+transform 0..6  Identity Year Month Day Hour Bucket Truncate
+```
+
+A field contains its name, nullable flag and type. Type, time unit and transform codes each occupy one byte. Decimal128 adds precision (u8) and scale (i8). Time64 adds a unit. Timestamp adds a unit, a presence flag and the optional timezone string. FixedSizeBinary, Bucket and Truncate add a u32 argument. List adds one nested type and Struct adds a sequence of fields.
+
+Use `TableMetadata::decode_with_config` with the registered baseline when properties are present. Validate overrides together so a valid pair can be restored even if setting the first key alone would fail. Plain `decode` uses an empty registry. Unknown required sections prevent reading. Unknown optional sections permit inspection but block writing and re-encoding. A writer must understand all writer features. Reject malformed lengths, trailing data and invalid metadata before publishing a result.
+
+V1 limits the complete object to 16 MiB, each collection to 65,536 entries and nested types to 64 levels including the root. New sections use IDs above 7. Validate the original metadata before deriving a replacement from its known fields.
+
 <a id="manifest-root"></a>
 ### File numbers and manifest root
 

@@ -543,6 +543,16 @@ impl TableConfigOverrides {
         Self::default()
     }
 
+    /// Restores a complete set of overrides, checking cross-field invariants
+    /// only after applying every value to a copy of the registered baseline.
+    pub fn try_from_map(
+        baseline: &ConfigOptions,
+        overrides: BTreeMap<String, String>,
+    ) -> Result<Self, BrewError> {
+        apply_table_overrides(baseline, &overrides)?;
+        Ok(Self { overrides })
+    }
+
     /// Validates and records a table-level override against `baseline`.
     ///
     /// Rejects unknown keys, keys with `table_overridable == false`, parse errors, and

@@ -4,7 +4,7 @@
 
 > **目标架构**　Cellar 定义统一的 Catalog 契约。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-ledger`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
-本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-ledger`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Protobuf 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
+本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-ledger`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Cellar 原生二进制 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
 
 ## 1. 元数据权属与提交边界
 
@@ -123,13 +123,15 @@ M2.1c 的 [CellarCatalog 契约](cellar.md#catalog-contract) 在同一 Catalog �
 - `ledger.fenced` 在每个已注册句柄首次观察到原生 `Closed(Fenced)` 时记一次。空闲句柄可能直到下次操作或关闭时才记录。`ledger.durable_wait` 记录发布时等待原生持久化的时间。不同调用的时间可能重叠。[Slate 适配层](../../../crates/brew-ledger-slate/src/metrics.rs) 每轮采集读取一次原生快照，跨压实 Worker 汇总。仅以固定标签区分缓存结果、条目类型和 GC 资源，不导出键、前缀、事务 ID 或 Worker ID。
 - 本地、内存和 S3 挂载在共享前通过 `with_metrics` 启用[键操作指标](../../../crates/brew-filesystem/src/metrics.rs)。统计完成的原语、包含条件失败在内的错误、纳秒耗时及成功载荷字节。组合调用可能触发多次原语。S3 HTTP 计数包含探测和重试。在独立挂载上用区间差值估算放大，后台维护也可能计入同一窗口。见[性能报告](../../perf/6-ledger.md)。
 
-#### M2.2 · 先定义 Catalog 语义，再设计持久化
+#### M2.2 · Cellar 编码与 Catalog 持久化
 
 M1 的 Ledger 提供通用键值、命名空间、快照、条件事务和决议查询。`DatabaseId` 用于隔离存储作用域。M1 不定义数据库注册记录、业务索引或编码。
 
-M2.2a 在 `brew-catalog` 先评审数据库、Schema、表和视图的逻辑模型，明确身份、名称冲突域、对象依赖、生命周期和事务可见性。区分 SQL 目录对象、恢复所需的注册信息与运行时挂载。
+M2.2a–d 在 `brew-cellar` 依次定义[表元数据](cellar.md#cellar-metadata)、提交、清单与检查点编码，验证恢复后再接入托管目录。Ledger 只保存字节。
 
-M2.2b 根据已确认的语义设计持久化映射。逐项区分需保存的事实与可重建状态，再确定记录、索引、版本兼容和原子更新条件。由映射需求决定是否需要独立的持久化类型。通用 Ledger 接口保持对 SQL 模型无感知。
+M2.2e 在 `brew-catalog` 先评审数据库、Schema、表和视图的逻辑模型，明确身份、名称冲突域、对象依赖、生命周期和事务可见性。区分 SQL 目录对象、恢复所需的注册信息与运行时挂载。
+
+M2.2f 根据已确认的语义设计持久化映射。逐项区分需保存的事实与可重建状态，再确定记录、索引、版本兼容和原子更新条件。由映射需求决定是否需要独立的持久化类型。通用 Ledger 接口保持对 SQL 模型无感知。
 
 **M3.4 装配边界**。`brew-engine` 的 `DatabaseManager` 按需打开并复用 `AttachedDatabase`，卸载仅释放运行时挂载。私有构造方法按引擎名分派。Cellar 先接入托管 `BrewCatalog`，独立模式接入后按属性选择 `ObjectNativeCatalog`。两种模式共享 Cellar 引擎。未知引擎打开失败。暂不引入独立工厂或扩展注册接口。
 
@@ -216,8 +218,8 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 │   └── consumer-<slot>-<digest>.json          # 多表共享消费槽写单元租约（及其 -request.json 礼让交接请求）
 ├── transactions/
 │   └── <txn_id>/
-│       ├── intent                             # 跨表 2PC 意图（Protobuf）：参与表列表、各自租约 generation、截止时间
-│       └── decision                           # 跨表 2PC 唯一决策（Protobuf，create-if-absent：Commit | Abort）
+│       ├── intent                             # 跨表 2PC 意图（Cellar 原生二进制）：参与表列表、各自租约 generation、截止时间
+│       └── decision                           # 跨表 2PC 唯一决策（Cellar 原生二进制，create-if-absent：Commit | Abort）
 └── tables/
     └── <slug>-<uuidv7>/                       # 每表独立目录与独立 Head Log（删表重建必铸新目录）
         ├── head                               # 可变，仅 CAS：format, features, incarnation, commit, window, batches, floor, floor_checkpoint, newest_payload, lease
@@ -251,11 +253,11 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 - **未来多写者所有者前缀**：多写者并发向同一表创建对象时，对象名携带 `<kind><unit>.<generation>` 归属标识，确保不同写单元或不同代际永不撞名。
 - **相对路径定位**：表条目在 `location` 内以相对路径 `tables/<slug>-<uuidv7>/data` 记录数据目录，打开时相对当前 `location` 解析，保证复制或迁移后的 `location` 完全自包含。
 
-### 3.2 编码规范（Protobuf `prost` + JSON Lease）
+### 3.2 编码规范（Cellar 原生二进制 + JSON Lease）
 
 | 对象类别 | 编码格式 | 演进与校验硬规则 |
 | --- | --- | --- |
-| `head`、Record、`wal/` Batch、Checkpoint、`transactions/<id>/{intent,decision}` | **Protocol Buffers（`prost`）** | ① **单次编码原字节拷贝**：Protobuf 编码非规范唯一，`head` 与批中必须保留每条记录的原始编码字节，Sealer 严禁重编码；② **禁用 `map` 与浮点数**：全部映射改用有序 `repeated` 条目，禁止在协议消息中出现 `float`/`double`；③ **零值与缺省分离**：`0` 具备独立语义的字段一律声明为 `optional`；④ **未知字段/动作/特性严格 Fail-Closed**：读者遇到未知 `format`、未知必需读特性或未知 Action 必须立即拒绝打开该表，严禁静默跳过（I11）；⑤ **新校验规则放 Writer 构建期，绝不放 `apply` 回放期**：`apply` 必须能无损回放历史版本提交的旧日志与 Checkpoint，新增约束仅在 Writer 构造新记录时拦截 |
+| `head`、Record、`wal/` Batch、Checkpoint、`transactions/<id>/{intent,decision}` | **Cellar 原生二进制** | 各对象共享基础编码规则，按访问方式选择布局。Head 和 Batch 保留记录原始字节，封批直接复制。映射条目排序，协议字段禁用浮点数，区分零值与缺省。遇到未知格式、必需读特性或 Action 时拒绝打开（I11）。新写入约束在构造记录时执行，保证 `apply` 能回放历史日志和检查点。 |
 | `leases/*.json`、`<lease>-request.json` | **JSON** | 人类可读、便于运维诊断；包含实例身份、进程 ID、租约代际 `generation`、交接目标与请求 ID |
 
 **表级格式演进（`format` + `features`）**：
@@ -282,7 +284,7 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 | `file_seq_high_water` | 表级 Head 已预留的最大文件号，初始为 0 | 校验租约并以当前值为条件执行 CAS。单独预留只改变 Head 版本和上界，不推进 commit 或 seq。后续写入必须保留最新上界。 |
 | `lease` | 本日志主写者的租约代际号（`LeaseGeneration`） | 接管时单次 CAS 提升 `lease` 立即使全部旧写者后续 CAS 失败并停止；旁路维护/多写者子单元代际存于表状态内 |
 
-每条 Record 携带 `cas_nonce`、写者 `lease` generation 及载荷（Cellar Protobuf Actions、Guards、以及所引用每个 Blob 的相对键、长度与 BLAKE3 摘要）。每表 `seq` 高水位、未决 `Prepare` 预留与源位点均存于表状态而非 Head 顶层字段，避免 Head 随分区或事务数膨胀。
+每条 Record 携带 `cas_nonce`、写者 `lease` generation 及载荷（Cellar Actions、Guards、以及所引用每个 Blob 的相对键、长度与 BLAKE3 摘要）。每表 `seq` 高水位、未决 `Prepare` 预留与源位点均存于表状态而非 Head 顶层字段，避免 Head 随分区或事务数膨胀。
 
 `cas_nonce` 仅在独立后端标识一次物理条件写，原样重发时保持不变。同一 Cellar 事务的 Prepare 和 Resolve 各自核实写入结果，共用逻辑 `txn_id`。
 
@@ -434,7 +436,7 @@ sequenceDiagram
 - **单表内事务**：折叠为该表 Head Log 的**单条原子记录**，1 次 Head CAS 即完成原子定序与发布。
 - **跨表多表事务**：通过 `transactions/<id>/{intent,decision}` 与各参与表 Head Log 执行标准 5 步 2PC：
 
-1. **写入 Intent**：协调者先写 `transactions/<id>/intent`（Protobuf），列出每个参与表、协调者在该表持有的租约 `generation` 以及截止时间（内部常量 **`60 s`**）。
+1. **写入 Intent**：协调者先写 `transactions/<id>/intent`（Cellar 原生二进制），列出每个参与表、协调者在该表持有的租约 `generation` 以及截止时间（内部常量 **`60 s`**）。
 2. **各表 `Prepare`**：协调者凭 Intent 声明的租约代际向每个参与表 Head CAS 写入 `Prepare` 记录。接收条件为本记录全部守卫成立且**不存在任何与本写集 Footprint 相交的未决 `Prepare`**。`Prepare` 生效后：① 其写集 Footprint 在该表保持**预留**，阻断后续任意相交写或相交 `Prepare`（`Resolve` 不重跑可变守卫）；② 其动作对读者不可见；③ 限制该表维护任务删除清理 Cutoff 不得越过该 `Prepare` 的最小 `seq`（Cutoff Cap）；④ 其引用的数据/DV/Blob 对象受保护，阻断孤儿清理与退役删除，且 Checkpoint 持久化未决 `Prepare`。
 3. **唯一 `Decide`（`create-if-absent`）**：所有参与表均接受 `Prepare` 后，协调者以 `put_immutable` 写入 `transactions/<id>/decision = Commit`。若 `60 s` 截止前未能确认 `Commit`，协调者放弃在途尝试并转写 `Abort`；截止后或当所有参与表 Head `lease` 均已超过 Intent 代际（再无 `Prepare` 能落地）时，任意恢复者也可写 `Abort`。`create-if-absent` 保证唯一决策。
 4. **各表 `Resolve`**：协调者或任意恢复者读取 `decision`，向各参与表写入 `Resolve` 记录（**不带租约代际守卫**，仅要求当前状态存在同 `txn_id` 与同 Footprint 的未决 `Prepare`，并豁免该 `Prepare` 自身预留）。**`Resolve` 将决策拷贝写入表日志，读者永不直接读取 `decision` 对象**，保证任意 `(table, commit)` 的状态纯粹是该表日志前缀的确定性函数（I6、I8）。
@@ -449,7 +451,7 @@ sequenceDiagram
 
 `TransactionContext` 是会话持有的独立对象。每笔事务由一个 `MetaTransaction` 管理，分配一个稳定的 `brew_txn::TxnId`。M1.4 实现 `brew-txn` 的协调逻辑和库级契约，M3.4 将其接入 Session。后台任务可以直接使用库级协议。
 
-- **库级协议**。首次访问时向对应的 `TransactionManager` 请求库内事务，后续按 `DatabaseId` 复用。库内 `Transaction` 的异步提交和回滚消费所有权。事务管理器按原 `TxnId` 查询决议，可在重启后重新创建。Ledger 仅作为集成测试后端。是否需要通用 DDL 参与者接口留到 M2.2 评估。
+- **库级协议**。首次访问时向对应的 `TransactionManager` 请求库内事务，后续按 `DatabaseId` 复用。库内 `Transaction` 的异步提交和回滚消费所有权。事务管理器按原 `TxnId` 查询决议，可在重启后重新创建。Ledger 仅作为集成测试后端。是否需要通用 DDL 参与者接口留到 M2.2f 评估。
 - **写入边界**。可读多个库，不保证跨库一致快照。引擎在产生变更前声明访问模式。第二个持久写库触发整笔回滚。会话临时库不占持久写槽位。库内多表原子性由库内实现保证。
 - **会话状态**。`SessionState` 包含 `Idle`、`InTransaction` 和 `Failed`。自动提交语句单独结束。显式事务中，Engine 接受普通 SQL 后发现解析、绑定、执行错误或取消，应立即中止并清理资源，保留失败状态。仅允许回滚或提交确认，后者必须报告未提交。协议分帧和认证拒绝发生在语句开始前，不改变会话状态。
 - **事务状态**。`TxnState` 从 `Active` 进入 `Committing`，成功进入 `Committed`。回滚经 `Aborting` 进入 `Aborted`。确定的写冲突或约束拒绝从 `Committing` 直接进入 `Aborted`。仅凭写者失去资格无法确认提交遭拒。无法确认的提交进入 `OutcomeUnknown`。丢失应答时保留写库和事务标识，按原 ID 查询决议。查无决议或查询失败都不能解释为回滚。

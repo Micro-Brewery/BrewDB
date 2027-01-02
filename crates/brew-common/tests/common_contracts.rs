@@ -1043,6 +1043,33 @@ fn four_layer_runtime_snapshots_session_ceilings_and_table_overrides() {
 }
 
 #[test]
+fn restore_table_overrides_validates_the_complete_map() {
+    let baseline = build_full_config_options();
+    let part = "cellar.vortex_part_rows";
+    let group = "cellar.vortex_row_group_rows";
+    // The first sorted entry alone exceeds the default row group size.
+    let restore = |pairs: &[(&str, &str)]| {
+        TableConfigOverrides::try_from_map(
+            &baseline,
+            pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+        )
+    };
+    assert!(restore(&[(part, "131072")]).is_err());
+    let restored = restore(&[(part, "131072"), (group, "262144")]).unwrap();
+    assert_eq!(restored.get(part), Some("131072"));
+    assert_eq!(restored.get(group), Some("262144"));
+    assert!(restore(&[("cellar.compaction_interval_ms", "5000")]).is_err());
+    assert!(restore(&[("unknown.key", "0")]).is_err());
+    assert_eq!(
+        baseline
+            .extension::<TestCellarConfig>()
+            .unwrap()
+            .vortex_part_rows,
+        8192
+    );
+}
+
+#[test]
 fn pure_logical_schema_permits_duplicates_and_derived_expressions() {
     // Empty schema
     let empty = Schema::empty();

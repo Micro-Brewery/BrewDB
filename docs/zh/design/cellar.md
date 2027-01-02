@@ -164,6 +164,40 @@ M2.1a 实现 [表定义](../../../crates/brew-cellar/src/table_metadata.rs) 与 
 - `DataFile` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
 - `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。
 
+### TableMetadata v1 编码
+
+M2.2a 编码一份不可变表定义。[固定字节样例](../../../crates/brew-cellar/tests/encoding.rs) 独立校验编码结果。目录负责存储与原子发布。对象不携带快照、事务、路径或租约。
+
+16 字节头依次保存 ASCII `CLLR`、对象类型 1 和编码版本 1（各一字节）、头长 16（u16）、正文长度（u32）及 CRC32C（u32）。校验覆盖第 0–11 字节及完整正文。定宽整数使用小端序，UUID 使用标准 UUID 顺序的 16 字节。表格式版本、特性要求和编码版本独立演进。
+
+正文先写表 UUID，接着依次写入五个 u32，分别为格式版本、当前 Schema ID、已分配列 ID 高水位、默认分区规则 ID 和默认排序规则 ID。其后顺序读取各段直到正文精确结束。每段由 u16 标签、字节长度和载荷组成。标签最高位表示读取该段是必需的，低 15 位为严格递增的非零段号。v1 已知段均设置最高位。未设置 TTL 时省略第 6 段，其余段即使集合为空也保留。
+
+长度与元素个数使用最短形式的无符号 LEB128（u32）。字符串先写字节长度再写 UTF-8，序列先写元素个数。布尔值为单字节 0 或 1。段内 ID 均为 u32。特性集合和属性键按 UTF-8 字节排序，禁止重复。
+
+| 段号 | 载荷 |
+| --- | --- |
+| 1 | 读端特性字符串序列、写端特性字符串序列 |
+| 2 | 按版本排列的 Schema 序列，每项写 ID 和列序列（列 ID、字段） |
+| 3 | 按主键顺序排列的列 ID 序列 |
+| 4 | 分区规则序列，每项写 ID 和分区字段序列（源列 ID、变换） |
+| 5 | 排序规则序列，每项写 ID 和排序字段序列（源列 ID、降序、空值在前） |
+| 6 | 时间列 ID 与保留毫秒数（u64） |
+| 7 | 属性键值字符串对序列 |
+
+```text
+type 0..7    Null Bool Int8 Int16 Int32 Int64 Int128 UInt8
+     8..15   UInt16 UInt32 UInt64 Float32 Float64 Decimal128 Date32 Time64
+     16..23  Timestamp Interval Uuid Utf8 Binary FixedSizeBinary List Struct
+time 0..3    Second Millisecond Microsecond Nanosecond
+transform 0..6  Identity Year Month Day Hour Bucket Truncate
+```
+
+字段依次包含名称、可空标记和类型。类型、时间单位和变换各用一字节编号。Decimal128 追加精度（u8）和小数位数（i8）。Time64 追加单位，Timestamp 再写时区存在标记及可选时区字符串。FixedSizeBinary、Bucket 和 Truncate 追加一个 u32 参数。List 追加一个嵌套类型，Struct 追加字段序列。
+
+存在表属性时使用 `TableMetadata::decode_with_config` 传入已注册的配置基线。所有覆盖项一起校验，允许恢复单独设置第一项时会失败的合法组合。普通 `decode` 使用空注册表。未知必需段阻止读取，未知可选段允许查看但禁止写入和重新编码。写入端须理解全部写端特性。长度非法、尾部多余数据或元数据语义不合法均须在返回对象前拒绝。
+
+v1 限制完整对象最多 16 MiB，每个集合最多 65,536 项，嵌套类型含根节点最多 64 层。新增段使用大于 7 的编号。从已知字段派生新表定义之前，须先对原始元数据调用 `validate_write`。
+
 <a id="manifest-root"></a>
 ### 文件号段与清单根
 

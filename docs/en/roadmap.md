@@ -68,7 +68,7 @@ flowchart LR
         M26["M2.6 Mem-tier / Inline Writes & I16"]
         M27["M2.7 Deletion Vectors & Coverage"]
         M28["M2.8 Stats / TTL / Compaction / REWRITE"]
-        M22["M2.2 Catalog models then BrewCatalog"]
+        M22["M2.2 Cellar encoding then Catalog and BrewCatalog"]
         M23["M2.3 Managed contract tests"]
         M21 --> M22 --> M23 --> M25
         M24 --> M25
@@ -162,14 +162,14 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 ### 4.1 Three-Tier Interface Freeze Policy
 
-1. **Design baseline.** Follow the [workspace](design/workspace.md) target graph and [catalog contract](design/ledger-txn.md). M1.2 selects the storage backend. M2.2 defines catalog semantics before mapping them to Ledger.
+1. **Design baseline.** Follow the [workspace](design/workspace.md) target graph and [catalog contract](design/ledger-txn.md). M1.2 selects the storage backend. M2.2 specifies Cellar encoding and catalog semantics before mapping them to Ledger.
 2. **Layer 0/1 Shared Cross-Track Code Interfaces (Frozen in M0):** Every foundational type, data-plane structure, and base trait shared directly across parallel tracks is frozen as real compilable Rust code in M0 with zero temporary placeholders:
    - **`M0.1` (`brew-common` & LCA boundary alignment):** Freezes `DatabaseId` and `QueryId` in pure `std`, `LogicalType`, pure logical `Schema`/`Field`, `BrewError`/`ErrorKind` (unified `Fenced`), modular dotted config framework (`config_namespace!` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`), relocated LCA contracts in target crates, and all 8 CI dependency guardrails;
    - **`M0.2` (`brew-vector` data plane):** Freezes `VECTOR_SIZE = 8192`, 3-state `Buffer<T>` & `BufferPin` borrowing, `Validity`/`Live<'l>`, `Selection`, 16B `StringView`, all 11 `#[non_exhaustive] Form`s, physical `Data`, schema-free hot-path `Chunk` (with `validate_against(&brew_common::Schema)`), `DictIdentity`, and minimal constructors—letting `brew-pipeline` and `brew-vortex` compile directly against real types from Day 1;
    - **`M0.3` (`brew-runtime` / `brew-pipeline`):** Freezes `WorkerPool`/`MemoryManager`/`BufferManager`/`IoManager` resource traits and the `Source`/`Operator`/`Sink`/`PipelineSchedule`/`TaskState`/`CancelToken` execution skeleton;
    - **`M0.4` (`brew-filesystem` Store C1–C9):** Freezes conditional-write store primitive traits (`put_immutable`/`If-Match` CAS/`probe_conditional_writes`) and the Store Contract (C1–C9) positive/negative conformance interface.
 3. **Subsystem External Boundary Interfaces (Frozen via "Contract-First PRs" at Entry Slices):** Upper subsystems in M1–M5 are intentionally NOT locked in M0; instead, upon entering each phase's entry Slice, teams enforce a strict **Contract-First PR** two-step workflow:
-   - **Step 1 (Contract PR):** The first small PR introduces only the subsystem's public Rust traits, core struct/enum signatures, `prost` Protobuf schemas, wire frame definitions, and error-code mappings with minimal compile stubs and doc comments; once reviewed and merged, downstream parallel tracks immediately build against the stable signatures;
+   - **Step 1 (Contract PR):** The first small PR introduces only the subsystem's public Rust traits, core struct/enum signatures, binary layouts, wire frame definitions, and error-code mappings with minimal compile stubs and doc comments; once reviewed and merged, downstream parallel tracks immediately build against the stable signatures;
    - **Step 2 (Implementation & Gate PRs):** Subsequent PRs populate internal algorithms, fault injection, and automated acceptance gates atop the frozen signatures; any necessary breaking change to a frozen cross-crate signature must land via an explicit PR updating all affected callers and the corresponding L2 design doc in sync.
 
 ### 4.2 Core Rust Interface Freeze Matrix Across All 23 Workspace Members
@@ -185,8 +185,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | Persistent Ledger and private filesystem adapter. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `TransactionManager`, `Transaction`, `MetaTransaction`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
-| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, checkpoint, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, database-local DDL coordination, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
+| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.2a`–`M2.2d`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, `TableMetadata`, `Action`, `Commit`, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, checkpoint, 2PC. |
+| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2e`–`M2.3`, `M3.2` | `BrewCatalog`, database-local DDL coordination, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | Contract-First PR | `M3.2` | SQL `Parser` entry point, immutable statement/expression `AST` definitions, and lexical/syntax `Span` error contract |
@@ -287,7 +287,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M1.2c-3c** Register metrics and measure latency, throughput, recovery and request amplification on local and object storage. [Release measurements](../perf/6-ledger.md).
   - **TODO · WAL flushing and publication lock**. Keep durable acknowledgements and the current lock. Compare default, shorter and explicit flushes on local storage and S3 for commit p99, throughput and request amplification. Before shortening the critical section, verify that existing snapshots and transactions retain stable views as `durable_seq` advances, pending writes stay private and decisions survive lost replies and takeover.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
-- **Acceptance:** Keys, values, namespaces, revisions and durable decisions survive reopen. Reject damaged identities and unsupported formats without silently initializing an empty store. Defer database registration and indexes to M2.2.
+- **Acceptance:** Keys, values, namespaces, revisions and durable decisions survive reopen. Reject damaged identities and unsupported formats without silently initializing an empty store. Defer database registration and indexes to M2.2f.
 
 #### `M1.3` · Conditional transactions, idempotence and decision lookup
 
@@ -298,7 +298,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M1.4` · Transaction coordination and recovery
 
 - **Prerequisites:** `M1.3`. Define participant and session state boundaries in `brew-txn`. Verify the lifecycle with Ledger in integration tests while keeping the two libraries independent.
-  - Each session owns a separate `TransactionContext`. Each `MetaTransaction` lazily opens and reuses a `Transaction` per database via its `TransactionManager`. Track session and transaction lifecycles with `SessionState` and `TxnState`. Revisit the need for `CommitParticipant` against the actual DDL path in M2.2.
+  - Each session owns a separate `TransactionContext`. Each `MetaTransaction` lazily opens and reuses a `Transaction` per database via its `TransactionManager`. Track session and transaction lifecycles with `SessionState` and `TxnState`. Revisit the need for `CommitParticipant` against the actual DDL path in M2.2f.
   - Run `cargo test -p brew-txn`. Check `cargo tree -p brew-txn --edges normal` for production independence from Ledger. Session integration follows in M3.4.
 - **M1 acceptance:** Test multi-database reads, one persistent write database, rejection and rollback on a second persistent write database, and cleanup of failed sessions. Recover from decisions after restart. Never report an unknown outcome as a rollback. This stage requires no object Heads, leases or 2PC files.
 
@@ -315,10 +315,14 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Run `cargo test --locked -p brew-cellar --test catalog` and `cargo test --locked -p brew-cellar --lib snapshot`. Verify hierarchical listings, rename and recreation, historical versions, conflicts and lost responses, atomic groups, pin lifetime and expiry boundaries. Exercise the contract with a test adapter and repeat on durable backends in M2.3 and ON.5. Guardrail 4 rejects direct and transitive dependencies from Cellar to `brew-txn`.
 - **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Ledger and SQL Catalog.
 
-#### `M2.2` · Logical catalog models and BrewCatalog persistence
+#### `M2.2` · Cellar encoding, logical catalog models and BrewCatalog persistence
 
-- **M2.2a · Logical model review**. Requires `M2.1`. In `brew-catalog`, define identity, naming conflicts, lifecycle and transaction visibility for databases, schemas, tables and views. Separate durable registration from live attachments. Review these semantics before M2.2b.
-- **M2.2b · Persistence mapping**. Requires reviewed M2.2a semantics. Design records, indexes, encoding, compatibility and conditional updates. Persist registrations and managed namespaces, table definitions, schemas, Actions, snapshots, checkpoints, inline records and transaction decisions in Ledger. The filesystem holds immutable data files. Inject the adapter directly in tests and wire the Engine in M3.4.
+- **M2.2a · Table metadata encoding**. Requires `M2.1`. Implement the native [TableMetadata](design/cellar.md#cellar-metadata) binary format in `brew-cellar` with a fixed header, CRC32C and sequential tag-length-payload sections. Run `cargo test --locked -p brew-cellar` for golden bytes, deterministic round trips, compatibility and corrupt inputs.
+- **M2.2b · Commit encoding**. Reuse binary primitives for dedicated Commit, Action and batched DataFile layouts. Verify single and bulk writes, action order, replacement groups and rejection of unknown actions.
+- **M2.2c · Manifest encoding**. Define the ManifestRoot directory and ManifestLeaf layout. Verify random access, partition pruning and removal masks keyed by original positions.
+- **M2.2d · Checkpoint recovery**. Encode checkpoints and immutable object references. Compare full replay with checkpoint plus suffix replay and reject corrupt or missing references.
+- **M2.2e · Logical model review**. Requires `M2.2d`. In `brew-catalog`, define identity, naming conflicts, lifecycle and transaction visibility for databases, schemas, tables and views. Separate durable registration from live attachments. Review these semantics before M2.2f.
+- **M2.2f · Persistence mapping**. Requires reviewed M2.2e semantics. Design records, indexes, encoding, compatibility and conditional updates. Persist registrations and managed namespaces, table definitions, schemas, Actions, snapshots, checkpoints, inline records and transaction decisions in Ledger. The filesystem holds immutable data files. Inject the adapter directly in tests and wire the Engine in M3.4.
   - Advance the high-water mark in a Ledger transaction. Store managed roots and leaves in Ledger. Test concurrent reservations, lost replies, retained references and crash recovery.
 - **Registration acceptance**. Names, IDs and revisions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID and stale updates fail. Reject corrupt or unsupported registration formats.
 - **Acceptance:** Without a standalone catalog, create namespaces and tables, evolve schemas, rename, load versions and drop and recreate tables. Reopen with empty caches and verify recovery without creating a parallel Head Log.
@@ -586,7 +590,7 @@ Start after M2.3. The five slices below preserve the previous standalone protoco
 - **Crates:** `brew-cellar`.
 - **Prerequisites:** `M0.4`, `M2.3`.
 - **Core Deliverables** (see [ledger-txn.md](design/ledger-txn.md) Sections 3–4.4):
-  - Define `prost` Protobuf schemas for `head`, Record, and `wal/` Batch (no `map`, no floats, single-encode raw-byte copy, 20-digit zero-padded commit numbers, per-table `format` + `features` including `newest-payload`);
+  - Define binary layouts for `head`, Record, and `wal/` Batch (sorted entries, no floats, single-encode raw-byte copy, 20-digit zero-padded commit numbers, per-table `format` + `features` including `newest-payload`);
   - Enforce fixed protocol constants and budget invariants: `H = 128 KiB`, `B = 64 KiB`, `K = 64`, `R = 32 KiB` (`> 16 KiB` spills to `records/<commit>-<attempt>` with BLAKE3), `newest_payload <= 4 MiB`, batch index max `1,024`, `R <= B`, and `H >= B + R + M`;
   - Implement payload-opaque `Writer`, `Reader`, `Writer::prepare_group` Group Commit, all 6 Copy Rule sub-rules, and background batch sealing (`wal/<first_commit>`), guaranteeing zero acknowledgement prior to Head CAS success (I1, I2).
 - **Mandatory Automated Acceptance Gate** ([ledger-txn.md](design/ledger-txn.md) Section 10.2 Item 2):
